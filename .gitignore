@@ -7,3 +7,7 @@ data/raw/
 .env
 data/athletes.db
 tests/
+AGENTS.md
+ARCHITECTURE.md
+PROJECT_STATUS.md
+ROADMAP.md

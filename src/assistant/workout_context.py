@@ -1,9 +1,12 @@
+from collections import Counter
+
 from src.analytics.workout_classification import (
     is_valid_number,
 )
 
 
 MAX_HISTORICAL_WORKOUTS = 5
+MAX_INTERVAL_PAIR_EXAMPLES = 2
 
 LOW_SIMILARITY_THRESHOLD = 65
 
@@ -105,9 +108,7 @@ def compact_status(
 def compact_aerobic_segment(segment):
     metrics = segment.get("metrics") or {}
 
-    efficiency = segment.get(
-        "efficiency"
-    ) or {}
+    efficiency = segment.get("efficiency") or {}
 
     drift = segment.get("drift") or {}
 
@@ -119,14 +120,10 @@ def compact_aerobic_segment(segment):
         "previous_load"
     ) or {}
 
-    duration = segment.get(
-        "duration_seconds"
-    )
+    duration = segment.get("duration_seconds")
 
     return {
-        "segment_id": segment.get(
-            "segment_id"
-        ),
+        "segment_id": segment.get("segment_id"),
 
         "status": compact_status(
             segment.get("status")
@@ -134,9 +131,7 @@ def compact_aerobic_segment(segment):
 
         "duration_minutes": (
             round(duration / 60, 2)
-
             if is_valid_number(duration)
-
             else None
         ),
 
@@ -146,7 +141,6 @@ def compact_aerobic_segment(segment):
 
         "metrics": select_fields(
             metrics,
-
             (
                 "average_power",
                 "average_heart_rate",
@@ -160,7 +154,6 @@ def compact_aerobic_segment(segment):
 
         "efficiency": select_fields(
             efficiency,
-
             (
                 "status",
                 "method",
@@ -171,22 +164,44 @@ def compact_aerobic_segment(segment):
             ),
         ),
 
-        "drift": select_fields(
-            drift,
-
-            (
-                "status",
-                "method",
-                "drift_percent",
-                "heart_rate_difference_bpm",
-                "half_power_difference_percent",
-                "reasons",
+        "drift": {
+            **select_fields(
+                drift,
+                (
+                    "status",
+                    "method",
+                    "drift_percent",
+                    "heart_rate_difference_bpm",
+                    "half_power_difference_percent",
+                    "reasons",
+                ),
             ),
-        ),
+
+            "first_half": select_fields(
+                drift.get("first_half"),
+                (
+                    "average_paired_power",
+                    "average_paired_heart_rate",
+                    "efficiency_factor",
+                ),
+            ),
+
+            "second_half": select_fields(
+                drift.get("second_half"),
+                (
+                    "average_paired_power",
+                    "average_paired_heart_rate",
+                    "efficiency_factor",
+                ),
+            ),
+
+            "interpretation": interpret_aerobic_drift(
+                drift
+            ),
+        },
 
         "accumulated_load": select_fields(
             accumulated,
-
             (
                 "status",
                 "elapsed_seconds_before_segment",
@@ -200,19 +215,17 @@ def compact_aerobic_segment(segment):
 
         "previous_load": select_fields(
             previous_load,
-
             (
                 "average_power",
                 "average_heart_rate",
                 "work_kj",
                 "power_coverage_ratio",
                 "complete_power",
+                "complete_timing",
             ),
         ),
 
-        "quality": segment.get(
-            "quality"
-        ),
+        "quality": segment.get("quality"),
     }
 
 
@@ -385,8 +398,7 @@ def compact_aerobic_history(history):
         summary["activity_id"]: summary
 
         for summary in history.get(
-            "historical_workout_summaries",
-            [],
+            "historical_workout_summaries", []
         )
     }
 
@@ -401,8 +413,7 @@ def compact_aerobic_history(history):
         ]
 
         summary = summaries_by_id.get(
-            activity_id,
-            {},
+            activity_id, {}
         )
 
         historical_workouts.append(
@@ -411,6 +422,57 @@ def compact_aerobic_history(history):
                 summary,
             )
         )
+
+    primary_comparisons = []
+
+    supporting_comparisons = []
+
+    for workout in historical_workouts:
+
+        item = {
+            "activity_id": workout[
+                "activity_id"
+            ],
+
+            "activity_name": workout[
+                "activity_name"
+            ],
+
+            "start_date": workout[
+                "start_date"
+            ],
+
+            "similarity_score": workout[
+                "similarity_score"
+            ],
+
+            "limitations": workout[
+                "limitations"
+            ],
+
+            **select_fields(
+                workout["summary"],
+                (
+                    "matched_pairs_count",
+                    "average_power_difference_watts",
+                    "average_heart_rate_difference_bpm",
+                    "average_efficiency_change_percent",
+                    "average_drift_difference_pp",
+                ),
+            ),
+        }
+
+        if workout["weak_similarity"]:
+
+            supporting_comparisons.append(
+                item
+            )
+
+        else:
+
+            primary_comparisons.append(
+                item
+            )
 
     progression = history.get(
         "within_workout_progression"
@@ -425,9 +487,11 @@ def compact_aerobic_history(history):
             "summary", {}
         ),
 
-        "historical_workouts": (
-            historical_workouts
-        ),
+        "primary_comparisons": primary_comparisons,
+
+        "supporting_comparisons": supporting_comparisons,
+
+        "historical_workouts": historical_workouts,
 
         "within_workout_progression": {
             "status": progression.get(
@@ -448,36 +512,192 @@ def compact_aerobic_history(history):
                 )
             ],
         },
+
+        "interpretation_notes": [
+            (
+                "При наличии primary_comparisons "
+                "используй их числовые показатели "
+                "в физиологическом сравнении"
+            ),
+
+            (
+                "Не подменяй физиологическое "
+                "сравнение структурным сходством"
+            ),
+
+            (
+                "supporting_comparisons имеют "
+                "низкий приоритет"
+            ),
+
+            (
+                "Положительное изменение EF "
+                "не доказывает улучшение формы"
+            ),
+
+            (
+                "Все differences рассчитаны "
+                "как новая тренировка минус "
+                "историческая тренировка"
+            ),
+        ],
     }
 
 
 def compact_target_analysis(target):
     status = target.get("status")
 
+    summary = target.get("summary") or {}
+
     return {
         **compact_status(status),
 
-        "summary": target.get(
-            "summary", {}
+        "summary": summary,
+
+        "execution_quality": summary.get(
+            "execution_quality_counts", {}
+        ),
+
+        "structural_matching": summary.get(
+            "matching_status_counts", {}
         ),
 
         "target_efforts": target.get(
             "target_efforts", []
+        )[:12],
+
+        "omitted_target_efforts_count": max(
+            0,
+            len(
+                target.get("target_efforts", [])
+            ) - 12,
         ),
 
         "interpretation_notes": [
             (
-                "Отсутствие автоматически "
-                "распознанного соответствия "
-                "не означает пропуск интервала"
+                "execution_quality и "
+                "structural_matching являются "
+                "независимыми характеристиками"
             ),
 
             (
-                "Выполнение задания оценивается "
-                "по фактическим данным внутри "
-                "целевого временного окна"
+                "Не складывай количества "
+                "из этих двух категорий"
+            ),
+
+            (
+                "При оценке выполнения задания "
+                "используй execution_quality"
+            ),
+
+            (
+                "no_detected_match означает "
+                "отсутствие структурного "
+                "соответствия, а не пропуск "
+                "интервала спортсменом"
+            ),
+
+            (
+                "no_work_blocks означает "
+                "отсутствие целевых интенсивных "
+                "блоков, но не отсутствие "
+                "аэробного задания"
+            ),
+
+            (
+                "При unavailable нельзя "
+                "утверждать, что запланированное "
+                "задание успешно выполнено"
             ),
         ],
+    }
+
+def interval_pair_priority(pair, prefer_recovery=False):
+    effort = pair.get("effort_comparison") or {}
+    quality = effort.get("comparison_quality") or {}
+    has_hr = quality.get("heart_rate_comparable") is True
+    recovery = pair.get("recovery_comparison") or {}
+    has_recovery = bool(recovery.get("comparable_checkpoints"))
+    return (
+        has_recovery if prefer_recovery else has_hr,
+        has_hr,
+        quality.get("quality") == "preliminary",
+        has_recovery,
+    )
+
+
+def compact_interval_pair(pair):
+    effort = pair.get("effort_comparison") or {}
+    quality = effort.get("comparison_quality") or {}
+    recovery = pair.get("recovery_comparison") or {}
+    result = {
+        **select_fields(pair, ("reference_effort_id", "candidate_effort_id", "pair_score")),
+        **select_fields(effort, ("status", "comparison_duration_seconds")),
+        "quality": select_fields(quality, (
+            "quality", "heart_rate_comparable", "limitations", "power_difference_percent",
+            "baseline_hr_difference_bpm", "previous_load_difference_kj",
+        )),
+        "differences": select_fields(effort.get("differences"), (
+            "average_power_watts", "average_heart_rate_bpm",
+        )),
+        "recovery": {
+            **select_fields(recovery, ("status", "comparable_checkpoints", "limitations", "error_type")),
+            "comparable_by_second": {
+                seconds: select_fields(checkpoint, (
+                    "heart_rate_drop_difference_bpm", "recovery_power_difference_watts",
+                    "comparison_quality", "limitations",
+                ))
+                for seconds, checkpoint in (recovery.get("checkpoints") or {}).items()
+                if checkpoint.get("status") == "ok"
+            },
+        },
+    }
+    for side in ("reference", "candidate"):
+        metrics = (effort.get(side) or {}).get("window_metrics")
+        result[side] = select_fields(metrics, ("average_power", "complete_power", "complete_timing"))
+    if quality.get("heart_rate_comparable") is True:
+        result["aligned_heart_rate"] = select_fields(effort.get("aligned_heart_rate"), (
+            "reference_average_hr", "candidate_average_hr", "coverage_ratio",
+        ))
+    return result
+
+
+def compact_interval_workout(comparison):
+    analysis = comparison.get("analysis") or {}
+    summary = analysis.get("summary") or {}
+    pairs = analysis.get("pairs") or []
+    # Один пример для ЧСС и, если первый его не содержит, один для восстановления.
+    ranked = sorted(pairs, key=interval_pair_priority, reverse=True)
+    if ranked and not (ranked[0].get("recovery_comparison") or {}).get("comparable_checkpoints"):
+        ranked[1:] = sorted(ranked[1:], key=lambda p: interval_pair_priority(p, True), reverse=True)
+    examples = ranked[:MAX_INTERVAL_PAIR_EXAMPLES]
+    recovery_reasons = set()
+    for pair in pairs:
+        recovery = pair.get("recovery_comparison") or {}
+        recovery_reasons.update(recovery.get("limitations") or [])
+        if recovery.get("error_type"):
+            recovery_reasons.add(recovery["error_type"])
+        for checkpoint in (recovery.get("checkpoints") or {}).values():
+            recovery_reasons.update(checkpoint.get("limitations") or [])
+    return {
+        **select_fields(comparison, (
+            "activity_id", "activity_name", "start_date", "similarity_score", "comparison_scope",
+        )),
+        **select_fields(analysis, (
+            "status", "matched_pairs_count", "analyzed_pairs_count", "skipped_pairs_count",
+            "reference_ignore_heart_rate", "candidate_ignore_heart_rate",
+        )),
+        "summary": select_fields(summary, (
+            "heart_rate_comparable_pairs", "quality_distribution", "limitations_distribution",
+            "power_difference_watts", "heart_rate_difference_bpm", "heart_rate_by_quality",
+            "baseline_hr_difference_bpm", "previous_load_difference_kj", "recovery",
+        )),
+        "skipped_pair_reasons": dict(Counter(
+            item["reason"] for item in (analysis.get("skipped_pairs") or []) if item.get("reason")
+        )),
+        "recovery_limitations": sorted(recovery_reasons),
+        "pair_examples": [compact_interval_pair(pair) for pair in examples],
+        "omitted_pair_examples_count": len(pairs) - len(examples),
     }
 
 
@@ -503,6 +723,13 @@ def compact_interval_analysis(interval):
             status
         )
 
+    comparisons = interval.get("comparisons") or []
+    skipped_reasons = Counter(
+        item["reason"] for item in (interval.get("skipped_workouts") or []) if item.get("reason")
+    )
+    aerobic_candidates = skipped_reasons.pop("aerobic_comparison_not_implemented", 0)
+    if aerobic_candidates:
+        skipped_reasons["aerobic_segment_candidates"] += aerobic_candidates
     return {
         **status_info,
 
@@ -511,6 +738,7 @@ def compact_interval_analysis(interval):
 
             (
                 "compared_workouts_count",
+                "skipped_workouts_count",
                 "total_matched_pairs",
                 "total_analyzed_pairs",
                 "heart_rate_comparable_pairs",
@@ -518,11 +746,15 @@ def compact_interval_analysis(interval):
             ),
         ),
 
-        "comparisons": interval.get(
-            "comparisons", []
-        )[:MAX_HISTORICAL_WORKOUTS],
+        "comparisons": [
+            compact_interval_workout(workout) for workout in comparisons[:MAX_HISTORICAL_WORKOUTS]
+        ],
+        "omitted_comparisons_count": max(0, len(comparisons) - MAX_HISTORICAL_WORKOUTS),
+        "skipped_workout_reasons": dict(skipped_reasons),
 
         "interpretation_notes": [
+            "Сводка охватывает все проанализированные пары. Примеры отобраны по "
+            "сопоставимости ЧСС и восстановления. Разницы — текущая тренировка минус аналог.",
             (
                 "Ноль сопоставимых контрольных "
                 "точек восстановления означает "
@@ -534,9 +766,57 @@ def compact_interval_analysis(interval):
 
 
 def compact_structural_analysis(structural):
+    """
+    Формирует компактное описание
+    структуры выполненной тренировки.
+
+    Не передаёт полные вложенные
+    результаты структурного сравнения.
+    """
     signature = structural.get(
         "latest_signature"
     ) or {}
+
+    effort_structure = signature.get(
+        "effort_structure"
+    ) or {}
+
+    root_efforts = effort_structure.get(
+        "root_efforts", []
+    )
+
+    effort_fields = (
+        "effort_id",
+        "duration_seconds",
+        "average_power",
+        "ftp_percent",
+        "power_category",
+        "duration_category",
+        "average_heart_rate",
+        "max_heart_rate",
+        "heart_rate_coverage_ratio",
+        "average_cadence",
+    )
+
+    compact_efforts = [
+        select_fields(effort, effort_fields)
+
+        for effort in root_efforts
+    ]
+
+    similar_workouts = []
+    for workout in structural.get("similar_workouts", [])[:MAX_HISTORICAL_WORKOUTS]:
+        item = select_fields(workout, (
+            "activity_id", "activity_name", "start_date", "similarity_score",
+            "similarity_level", "comparison_scope",
+        ))
+        for source, destination in (
+            ("candidate_activity_id", "activity_id"), ("candidate_activity_name", "activity_name"),
+            ("candidate_start_date", "start_date"), ("score", "similarity_score"),
+        ):
+            if source in workout:
+                item[destination] = workout[source]
+        similar_workouts.append(item)
 
     return {
         **compact_status(
@@ -551,21 +831,61 @@ def compact_structural_analysis(structural):
             "load_profile"
         ),
 
-        "effort_structure": signature.get(
-            "effort_structure"
-        ),
+        "effort_structure": {
+            **select_fields(
+                effort_structure,
+                (
+                    "structure_type",
+                    "root_efforts_count",
+                    "nested_efforts_count",
+                    "unique_work_seconds",
+                    "work_fraction",
+                    "root_effort_summary",
+                    "category_summary",
+                ),
+            ),
+
+            "root_efforts": compact_efforts[:12],
+
+            "omitted_root_efforts_count": max(
+                0,
+                len(compact_efforts) - 12,
+            ),
+        },
 
         "similar_workouts_found": structural.get(
             "similar_workouts_found"
         ),
 
-        "similar_workouts": structural.get(
-            "similar_workouts", []
-        )[:MAX_HISTORICAL_WORKOUTS],
+        "similar_workouts": similar_workouts,
 
         "signature_statistics": structural.get(
             "signature_statistics"
         ),
+
+        "interpretation_notes": [
+            (
+                "Структурное сходство характеризует "
+                "похожесть нагрузки, а не физиологии"
+            ),
+
+            (
+                "Отдельные распознанные усилия "
+                "не обязательно являются "
+                "запланированными интервалами"
+            ),
+
+            (
+                "Список усилий ограничен "
+                "первыми 12 элементами"
+            ),
+
+            (
+                "Для гонок распознанная структура "
+                "не доказывает наличие "
+                "заранее заданного плана"
+            ),
+        ],
     }
 
 
@@ -761,4 +1081,80 @@ def build_workout_llm_context(unified_result):
 
             "Отсутствие аэробных сегментов не означает отсутствие аэробной нагрузки",
         ],
+    }
+
+def interpret_aerobic_drift(drift):
+    """
+    Интерпретирует направление аэробного дрейфа
+    согласно используемой в проекте формуле.
+
+    Не оценивает изменение физической формы.
+    """
+    drift = drift or {}
+
+    status = drift.get("status")
+
+    value = drift.get("drift_percent")
+
+    result = {
+        "available": False,
+        "direction": None,
+        "explanation": (
+            "Аэробный дрейф не рассчитан"
+        ),
+        "fitness_change": None,
+    }
+
+    if status not in {"ok", "partial"}:
+        return result
+
+    if not is_valid_number(value):
+        return result
+
+    if value < 0:
+        direction = "efficiency_increased"
+
+        explanation = (
+            "EF во второй половине сегмента выше, "
+            "чем в первой. Отрицательный дрейф "
+            "означает увеличение отношения "
+            "мощности к ЧСС, а не снижение "
+            "эффективности."
+        )
+
+    elif value > 0:
+        direction = "efficiency_decreased"
+
+        explanation = (
+            "EF во второй половине сегмента ниже, "
+            "чем в первой. Положительный дрейф "
+            "означает снижение отношения "
+            "мощности к ЧСС."
+        )
+
+    else:
+        direction = "efficiency_unchanged"
+
+        explanation = (
+            "Рассчитанное изменение EF между "
+            "половинами сегмента равно нулю "
+            "с учётом точности округления."
+        )
+
+    return {
+        **result,
+
+        "available": True,
+
+        "direction": direction,
+
+        "explanation": explanation,
+
+        "measurement_status": status,
+
+        "limitation": (
+            "Направление дрейфа не является "
+            "доказательством изменения "
+            "физической формы"
+        ),
     }
