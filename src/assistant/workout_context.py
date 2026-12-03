@@ -1,4 +1,5 @@
 from collections import Counter
+import math
 
 from src.analytics.workout_classification import (
     is_valid_number,
@@ -124,6 +125,8 @@ def compact_aerobic_segment(segment):
 
     return {
         "segment_id": segment.get("segment_id"),
+        "analysis_start": segment.get("analysis_start"),
+        "analysis_end": segment.get("analysis_end"),
 
         "status": compact_status(
             segment.get("status")
@@ -173,6 +176,8 @@ def compact_aerobic_segment(segment):
                     "drift_percent",
                     "heart_rate_difference_bpm",
                     "half_power_difference_percent",
+                    "paired_half_power_difference_percent",
+                    "excluded_middle_seconds",
                     "reasons",
                 ),
             ),
@@ -180,6 +185,10 @@ def compact_aerobic_segment(segment):
             "first_half": select_fields(
                 drift.get("first_half"),
                 (
+                    "status",
+                    "paired_coverage_ratio",
+                    "paired_seconds",
+                    "expected_seconds",
                     "average_paired_power",
                     "average_paired_heart_rate",
                     "efficiency_factor",
@@ -189,6 +198,10 @@ def compact_aerobic_segment(segment):
             "second_half": select_fields(
                 drift.get("second_half"),
                 (
+                    "status",
+                    "paired_coverage_ratio",
+                    "paired_seconds",
+                    "expected_seconds",
                     "average_paired_power",
                     "average_paired_heart_rate",
                     "efficiency_factor",
@@ -271,6 +284,7 @@ def compact_aerobic_comparison(comparison):
         "paired_heart_rate",
         "efficiency_factor",
         "drift_percent",
+        "drift_status",
         "accumulated_work_kj",
         "previous_work_kj",
         "elapsed_seconds",
@@ -1095,80 +1109,41 @@ def build_workout_llm_context(unified_result):
 
 
 def interpret_aerobic_drift(drift):
-    """
-    Интерпретирует направление аэробного дрейфа
-    согласно используемой в проекте формуле.
-
-    Не оценивает изменение физической формы.
-    """
-    drift = drift or {}
-
+    """Интерпретирует рассчитанный дрейф одного сегмента, не форму."""
+    drift = drift if isinstance(drift, dict) else {}
     status = drift.get("status")
-
     value = drift.get("drift_percent")
-
+    limitation = (
+        "Вывод относится только к данному сегменту; "
+        "не доказывает изменение физической формы и не описывает всю тренировку."
+    )
     result = {
         "available": False,
         "direction": None,
-        "explanation": (
-            "Аэробный дрейф не рассчитан"
-        ),
+        "drift_sign": "unavailable",
+        "scope": "segment",
+        "measurement_status": status,
+        "explanation": "Аэробный дрейф не рассчитан или недоступен для интерпретации.",
+        "limitation": limitation,
         "fitness_change": None,
     }
-
-    if status not in {"ok", "partial"}:
+    if (status not in {"ok", "partial"} or isinstance(value, bool)
+            or not is_valid_number(value) or not math.isfinite(value)):
         return result
-
-    if not is_valid_number(value):
-        return result
-
     if value < 0:
-        direction = "efficiency_increased"
-
-        explanation = (
-            "EF во второй половине сегмента выше, "
-            "чем в первой. Отрицательный дрейф "
-            "означает увеличение отношения "
-            "мощности к ЧСС, а не снижение "
-            "эффективности."
-        )
-
+        sign, direction = "negative", "efficiency_increased"
+        explanation = "Отрицательный аэробный дрейф: EF во второй половине сегмента выше."
     elif value > 0:
-        direction = "efficiency_decreased"
-
-        explanation = (
-            "EF во второй половине сегмента ниже, "
-            "чем в первой. Положительный дрейф "
-            "означает снижение отношения "
-            "мощности к ЧСС."
-        )
-
+        sign, direction = "positive", "efficiency_decreased"
+        explanation = "Положительный аэробный дрейф: EF во второй половине сегмента ниже."
     else:
-        direction = "efficiency_unchanged"
+        sign, direction = "zero", "efficiency_unchanged"
+        explanation = "Нулевой аэробный дрейф: изменение EF не выявлено с точностью округления."
+    if status == "partial":
+        limitation += " Покрытие парных измерений неполное; физиологический вывод ограничен."
+    return {**result, "available": True, "direction": direction,
+            "drift_sign": sign, "explanation": explanation, "limitation": limitation}
 
-        explanation = (
-            "Рассчитанное изменение EF между "
-            "половинами сегмента равно нулю "
-            "с учётом точности округления."
-        )
-
-    return {
-        **result,
-
-        "available": True,
-
-        "direction": direction,
-
-        "explanation": explanation,
-
-        "measurement_status": status,
-
-        "limitation": (
-            "Направление дрейфа не является "
-            "доказательством изменения "
-            "физической формы"
-        ),
-    }
 
 def compact_target_effort(effort):
     """

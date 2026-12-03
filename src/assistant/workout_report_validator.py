@@ -56,6 +56,7 @@ def _normalized_text(text: str) -> str:
         .replace("–", "-")
         .replace("—", "-")
         .replace("\u00a0", " ")
+        .replace(r"\_", "_")
     )
 
 
@@ -149,6 +150,67 @@ def _validate_labeled_number(
     return checked
 
 
+
+def _validate_ftp(text, context, errors, warnings):
+    """Absolute FTP and average workout power / FTP are different quantities."""
+    ftp = _number((context.get("ftp_info") or {}).get("ftp"))
+    power = _number(((context.get("structural") or {}).get("load_profile") or {}).get("average_power"))
+    absolute = relative = 0
+    absolute_pattern = re.compile(
+        r"\b(?:ftp\b(?!\s*/\s*кг)|функциональн\w+\s+порог\w*)"
+        r"(?:(?!\bftp\b)[^\d\n%!?;.]){0,60}?(?P<value>" + _NUMBER + r")"
+        r"(?!\d|[.,]\d)\s*(?:(?:вт|w)\b(?!\s*/)|(?=$|[;.!?\n)]))", re.M)
+    ratio_after = re.compile(
+        r"\bftp\s*[:=\-]?\s*(?:составил\w*\s*)?(?P<value>" + _NUMBER + r")\s*%")
+    ratio_before = re.compile(
+        r"(?P<value>" + _NUMBER + r")\s*%\s*(?:от\s+)?(?:вашего\s+)?ftp\b")
+    for raw_line, history, _, _ in _report_lines(text, context):
+        line = raw_line.replace("**", "").replace("`", "")
+        for m in absolute_pattern.finditer(line):
+            if re.search(r'к весу|на кг|на килограмм|/\s*(?:кг|kg)', m.group()):
+                continue
+            value = _parse_number(m.group('value'))
+            if ftp is None or ftp <= 0:
+                _add_issue(warnings, 'ftp_not_verifiable', 'FTP на дату тренировки недоступен.', evidence=m.group())
+                continue
+            absolute += 1
+            if not _close(value, ftp, absolute=1.0):
+                _add_issue(errors, 'ftp_mismatch', f'FTP {value:g} Вт не соответствует Python: {ftp:g} Вт.', evidence=m.group(), source='ftp_info.ftp')
+        if history:
+            continue
+        # A percentage attached to an individual effort is not a workout mean.
+        # Split sentences without splitting decimal numbers.
+        for clause in re.split(r'(?<=[.!?])\s+(?=[а-яa-z])|;', line):
+            workout_mean = bool(re.search(r'средн\w*\s+(?:мощност\w*|процент\w*)|процент\w*\s+(?:средн\w*\s+)?мощност|average\s+power', clause))
+            if re.search(r'нормализованн\w*\s+мощност|normalized\s+power|максимальн\w*\s+мощност', clause) and not re.search(r'средн\w*\s+мощност', clause):
+                continue
+            effort = bool(re.search(r'\b(?:сегмент|интервал|усили[еяй]|блок|отрезок)\w*', clause))
+            if effort and not re.search(r'всей тренировк|за всю тренировку|за тренировку', clause):
+                continue
+            # Explicit average-power scope, or a statement about the whole workout.
+            if not workout_mean and not re.search(r'тренировк\w*[^.!?]{0,100}(?:на уровне|выполнял\w*|составил\w*)', clause):
+                continue
+            matches = list(ratio_after.finditer(clause)) + list(ratio_before.finditer(clause))
+            seen = set()
+            for m in matches:
+                span = m.span('value')
+                if span in seen:
+                    continue
+                seen.add(span)
+                if ftp is None or ftp <= 0 or power is None or power < 0:
+                    _add_issue(warnings, 'ftp_average_power_percent_not_verifiable', 'Нет FTP или средней мощности всей тренировки.', evidence=m.group())
+                    continue
+                relative += 1
+                raw = m.group('value')
+                expected = power / ftp * 100
+                # Allow 0.01 percentage point for rounding of input average power.
+                tolerance = max(0.01, 0.5 * 10 ** (-len(raw.replace(',', '.').partition('.')[2])) + 1e-8)
+                if abs(_parse_number(raw) - expected) > tolerance:
+                    _add_issue(errors, 'ftp_average_power_percent_mismatch',
+                               f'Процент средней мощности от FTP: Python {expected:.2f}%, а не {raw}%.',
+                               evidence=m.group(), source='structural.load_profile.average_power / ftp_info.ftp')
+    return absolute, relative
+
 def _collect_dates(context: dict[str, Any]) -> set[date]:
     dates: set[date] = set()
     for path, value in _walk(context):
@@ -205,7 +267,9 @@ def _validate_historical_dates(
     errors: list[dict[str, Any]],
     warnings: list[dict[str, Any]],
 ) -> int:
-    if not re.search(r"сравнен|истори|аналог|прошл(?:ой|ую|ых)\s+трен", text):
+    history_text = "\n".join(line for line, history, source, _ in _report_lines(text, context)
+                             if history and not isinstance(source, tuple))
+    if not re.search(r"сравнен|истори|аналог|прошл(?:ой|ую|ых)\s+трен", history_text):
         return 0
 
     workout = context.get("workout") or {}
@@ -240,7 +304,31 @@ def _validate_historical_dates(
             f"Дата «{raw}» в историческом сравнении отсутствует среди дат переданных Python аналогов.",
             evidence=raw,
         )
-    if not report_dates:
+    ordered_dates = any(_ordered_historical_comparison(line.replace("**", "").replace("`", ""), context, [], []) is not None
+                        for line in history_text.splitlines())
+    if not ordered_dates and not _extract_report_dates(history_text, workout_date.year if workout_date else None):
+        absence_pattern = re.compile(
+            r'(?:невозможно|нельзя|не удалось)\s+(?:провести|выполнить)[^\n.]{0,60}сравнен'
+            r'|(?:не найдено|нет|не обнаружено)\s+сопоставим\w*\s+(?:историческ\w*\s+)?(?:трениров|аналог)'
+            r'|(?:историческ\w*|аэробн\w*)[\w\s]{0,30}сравнени\w*[^\n.]{0,35}(?:недоступ\w*|невозмож\w*)'
+            r'|(?:не найдено|нет|отсутствуют)\s+сопоставим\w*[^\n.]{0,45}(?:трениров|аналог)'
+            r'|(?:историческ\w*|аэробн\w*)[\w\s]{0,30}сравнени\w*[^\n.]{0,45}не\s+(?:проводил\w*|выполнял\w*|доступн\w*)'
+            r'|(?:нет|отсутствуют|не предоставлено достаточно|недостаточно)\s+данн\w*[^\n.]{0,100}(?:сравнен|историческ\w*\s+аналог)'
+            r'|не обнаружено подходящ\w*[^\n.]{0,60}сегмент\w*[^\n.]{0,40}сравнен'
+            r'|(?:не найдено|не обнаружено)\s+сопоставим\w*[^\n.]{0,80}(?:историческ\w*|трениров)'
+            r'|невозможно[^\n.]{0,150}сравнит\w*\s+с\s+историческ\w*\s+трениров'
+            r'|(?:нет|не предоставлено достаточно|недостаточно)\s+данн\w*[^\n.]{0,150}историческ\w*\s+аналог'
+        )
+        comparable = any(kind in ('interval', 'aerobic') for _, _, kind in _historical_rows(context))
+        # Do not suppress a warning for a positive historical comparison merely
+        # because another sentence says that some other metric is unavailable.
+        claims = [line for line in history_text.splitlines()
+                  if not _section_heading(line) and _HISTORY_MARKER.search(line)
+                  and not re.fullmatch(r"(?:[-*+ ]*)\*\*[^*]+\*\*\s*:?[ ]*", line)
+                  and not re.search(r"^#{1,6}\s", line)]
+        if (claims and not comparable and all(absence_pattern.search(line) for line in claims)
+                and not re.search(r'выше|ниже|сопоставлено|показывает|подтверждает|сходная динамика', "\n".join(claims))):
+            return checked
         _add_issue(
             warnings,
             "historical_dates_not_explicit",
@@ -290,56 +378,363 @@ def _validate_unsupported_fitness_claims(
     return count
 
 
-def _validate_drift(
-    text: str,
-    context: dict[str, Any],
-    errors: list[dict[str, Any]],
-    warnings: list[dict[str, Any]],
-) -> int:
-    drift_values = _numeric_values(context, {"drift_percent"})
-    pattern = re.compile(
-        rf"(?:дрейф|drift)[^.\n]{{0,45}}?(?P<value>{_NUMBER})\s*%",
-        re.IGNORECASE,
-    )
-    matches = list(pattern.finditer(text))
-    checked = 0
+# Дрейф — свойство одного непрерывного сегмента, а не произвольное
+# число из дерева контекста. Исторический кандидат имеет свой источник.
+_DRIFT_ANCHOR = r'(?:дрейф\w*|\bdrift\b)'
+_DRIFT_SIGN_WORD = r'(?:положительн\w*|отрицательн\w*|нулев\w*)'
+_DRIFT_NUMBER = re.compile(
+    _DRIFT_ANCHOR
+    + r'(?:(?!,\s|\b(?:ef|чсс|ftp|мощност\w*|пульс\w*)\b)[^%!?;]){0,80}?'
+    + r'(?P<value>' + _NUMBER + r')\s*%'
+)
+_DRIFT_NUMBER_REVERSE = re.compile(
+    r'(?P<value>' + _NUMBER + r')\s*%\s*\)?\s*(?:аэробн\w*\s+)?' + _DRIFT_ANCHOR
+)
+_DRIFT_SIGN_BEFORE = re.compile(
+    r'(?P<word>' + _DRIFT_SIGN_WORD + r')\s+'
+    r'(?:(?:аэробн\w*|процент\w*|величин\w*|значени\w*)\s+){0,3}' + _DRIFT_ANCHOR
+)
+_DRIFT_SIGN_AFTER = re.compile(
+    _DRIFT_ANCHOR + r'(?:\s+эффективност\w*)?'
+    r'(?:\s*[:=,-]\s*|\s+)(?:(?:не\s+)?(?:явля\w*|был\w*|оказал\w*)\s+)?'
+    r'(?:не\s+)?(?P<word>' + _DRIFT_SIGN_WORD + r')'
+    r'|' + _DRIFT_ANCHOR
+    + r'[^;!?]{0,80}?(?:явля\w*|был\w*|оказал\w*)\s+(?:не\s+)?'
+    r'(?P<word_late>' + _DRIFT_SIGN_WORD + r')'
+)
+_DRIFT_WHOLE_SCOPE = re.compile(
+    r'(?:вс[её]й|целой|вс[юеё]|за всю|по всей|в целом по)\s+тренировк\w*'
+    r'|тренировк\w*\s+в целом|(?:первой|второй|обеих)\s+половин\w*\s+тренировк\w*'
+    r'|за тренировку|(?:общ(?:ий|его|ему)|суммарн\w*)\s+(?:аэробн\w*\s+)?дрейф\w*'
+    r'|дрейф\w*\s+(?:(?:текущ\w*|данн\w*)\s+)?тренировк\w*'
+)
+_DRIFT_SCOPE_NEGATED = re.compile(
+    r'не\s+(?:относится|характеризует|описывает|доказывает|означает|распространяется|является)'
+    r'|(?:а\s+)?не\s+(?:вс[её]й|всю|за всю|по всей|для всей|во второй половине)\s+тренировк\w*'
+)
+_DRIFT_UNAVAILABLE = re.compile(
+    _DRIFT_ANCHOR + r'[^;!?]{0,45}?(?:не\s+(?:был\w*\s+)?(?:рассчитан\w*|доступ\w*)|недоступ\w*|не определ[её]н\w*)'
+    r'|(?:нет|недостаточно)\s+(?:пригодных\s+)?данных\s+для\s+(?:оценки|расч[её]та)\s+(?:аэробн\w*\s+)?' + _DRIFT_ANCHOR
+    + r'|данн\w*\s+(?:о|об|по)\s+(?:аэробн\w*\s+)?' + _DRIFT_ANCHOR + r'\s+(?:нет|отсутству\w*|недоступ\w*)'
+    r'|не (?:найден\w*|обнаружен\w*)[^;!?]{0,100}сегмент\w*[^;!?]{0,50}для (?:оценки|расч[её]та|(?:детальн\w*\s+)?анализа)[^;!?]{0,35}' + _DRIFT_ANCHOR
+)
+_DRIFT_ZERO_CLAIM = re.compile(
+    _DRIFT_ANCHOR + r'\s+(?:отсутствует|равен нулю|не наблюдался|не выявлен)'
+)
+_DRIFT_EF_DIRECTION = re.compile(
+    r'(?:\bef\b|отношени\w*\s+мощности\s+к\s+чсс|эффективност\w*)'
+    r'[^;!?]{0,70}?(?P<direction>не изменил\w*|выше|ниже|увелич\w*|сниз\w*|повыс\w*|уменьш\w*|вырос\w*|упал\w*)'
+)
+_DRIFT_QUALITY_OVERSTATEMENT = re.compile(
+    r'без ограничени\w*|полност\w* достовер\w*'
+    r'|(?:абсолютно|однозначно) (?:достовер\w*|подтвержда\w*)|\bполное покрытие\b'
+)
+_DRIFT_FITNESS_INFERENCE = re.compile(
+    r'(?:доказыва\w*|свидетельству\w*|подтвержда\w*)\s+(?:о\s+)?'
+    r'(?:рост\w*|улучш\w*|ухудш\w*|повыш\w*|сниж\w*)\s+'
+    r'(?:(?:аэробн\w*|физическ\w*)\s+)?'
+    r'(?:форм\w*|выносливост\w*|тренированност\w*|устойчивост\w* к усталости)'
+)
+_DRIFT_DIFF_LABEL = re.compile(
+    r'(?:разниц\w*|различ\w*|изменени\w*)[^;!?]{0,30}дрейф|'
+    r'дрейф\w*[^;!?]{0,35}(?:выше|ниже|больше|меньше)\s+на'
+)
+_DRIFT_PP = re.compile(r'\bп\.?\s*п\.?\b|процентн\w*\s+пункт\w*')
+_DRIFT_HISTORY_SCOPE = re.compile(
+    r'аналог\w*|истори\w*|прошл\w*\s+тренировк\w*|предыдущ\w*\s+тренировк\w*'
+)
+_DRIFT_CURRENT_SCOPE = re.compile(
+    r'(?:текущ\w*|анализируем\w*|референсн\w*)\s+(?:тренировк\w*|сегмент\w*)'
+)
 
-    for match in matches:
-        value = _parse_number(match.group("value"))
-        if not drift_values:
-            _add_issue(
-                warnings,
-                "drift_not_verifiable",
-                "В отчёте указан дрейф, но в контексте нет рассчитанного значения дрейфа.",
-                evidence=match.group(0),
-            )
-            continue
-        checked += 1
-        if not any(_close(value, expected, absolute=0.15, relative=0.01) for expected, _ in drift_values):
-            _add_issue(
-                errors,
-                "drift_value_mismatch",
-                "Значение дрейфа в отчёте не совпадает ни с одним рассчитанным Python сегментом.",
-                evidence=match.group(0),
-            )
 
-    # Отдельно проверяем словесное направление, если отчёт связывает его с числом.
-    for match in re.finditer(r"(отрицательн\w+|положительн\w+)\s+(?:аэробн\w+\s+)?дрейф", text):
-        word = match.group(1)
-        nearby = text[max(0, match.start() - 70):match.end() + 70]
-        numeric_match = re.search(_NUMBER + r"\s*%", nearby)
-        if not numeric_match:
+def _drift_sign(value):
+    return 'negative' if value < 0 else 'positive' if value > 0 else 'zero'
+
+
+def _drift_sources(context):
+    """Возвращает только сегменты текущей тренировки и кандидатов истории."""
+    current = []
+    historical = {}
+    segments = [seg for seg in (context.get('aerobic') or {}).get('segments') or [] if isinstance(seg, dict)]
+    if segments and all(isinstance(seg.get('analysis_start'), str) and seg.get('analysis_start') for seg in segments):
+        # Compact context preserves UTC ISO timestamps; synthetic fixtures without
+        # timestamps deliberately retain the supplied segment order.
+        segments = sorted(segments, key=lambda seg: seg['analysis_start'])
+    for seg in segments:
+        drift = seg.get('drift') or {}
+        status = drift.get('status')
+        value = _number(drift.get('drift_percent')) if status in ('ok', 'partial') else None
+        current.append((seg.get('segment_id'), value, status))
+    for row, _, kind in _historical_rows(context):
+        if kind != 'aerobic':
             continue
-        reported = _parse_number(numeric_match.group(0).rstrip("%").strip())
-        expected_negative = word.startswith("отрицательн")
-        if (reported < 0) != expected_negative and reported != 0:
-            _add_issue(
-                errors,
-                "drift_direction_mismatch",
-                "Словесное направление дрейфа противоречит знаку указанного значения.",
-                evidence=match.group(0) + " / " + numeric_match.group(0),
-            )
-    return checked
+        for pair in row.get('pairs') or []:
+            seg = pair.get('candidate') or {}
+            status = seg.get('drift_status')
+            value = _number(seg.get('drift_percent')) if status in ('ok', 'partial') else None
+            item = (seg.get('segment_id'), value, status)
+            bucket = historical.setdefault(row['activity_id'], [])
+            if item not in bucket:
+                bucket.append(item)
+    return current, historical
+
+
+def _drift_select_segments(clause, sources, *, chronological=True):
+    """Не подставляет первый сегмент, если явно назван другой или неизвестный."""
+    ids = {str(sid).lower(): sid for sid, _, _ in sources if sid is not None}
+    named = {sid for label, sid in ids.items()
+             if re.search(r'(?<!\w)' + re.escape(label) + r'(?!\w)', clause)}
+    raw_ids = set(re.findall(r'\b(?:aerobic|seg|segment)[_-][a-z0-9_-]+\b', clause))
+    raw_ids.discard('segment_id')
+    raw_ids.update(re.findall(r'\bsegment_id\s*[:=]\s*([a-z0-9_-]+)', clause))
+    unknown = bool(raw_ids - ids.keys())
+    numbers = set(re.findall(r'сегмент\w*\s*(?:№\s*)?(\d+)\b', clause))
+    ordinals = {'перв': '1', 'втор': '2', 'треть': '3', 'четверт': '4', 'пят': '5'}
+    for prefix, number in ordinals.items():
+        if re.search(r'\b' + prefix + r'\w*\s+(?:аэробн\w*\s+)?сегмент\w*', clause):
+            if chronological:
+                index = int(number) - 1
+                if index >= len(sources) or sources[index][0] is None:
+                    unknown = True
+                else:
+                    sid = sources[index][0]
+                    if named and named != {sid}:
+                        unknown = True
+                    named.add(sid)
+            else:
+                numbers.add(number)
+    for number in numbers:
+        matches = {sid for label, sid in ids.items()
+                   if re.search(r'(?:^|[_-])0*' + re.escape(number) + r'$', label)}
+        if len(matches) != 1:
+            unknown = True
+        named.update(matches)
+    if re.search(r'\bпоследн\w*\s+(?:аэробн\w*\s+)?сегмент\w*', clause):
+        # Current segments are ordered by time in compact context. Historical
+        # pair examples are not a complete chronological list.
+        if chronological and sources and sources[-1][0] is not None:
+            last = sources[-1][0]
+            if named and named != {last}:
+                unknown = True
+            named.add(last)
+        else:
+            unknown = True
+    return [s for s in sources if s[0] in named] if named else sources, bool(named), unknown
+
+
+def _drift_declared_signs(clause):
+    """Знак числа и слово «положительный»/«отрицательный» — разные факты."""
+    found = set()
+    for pattern in (_DRIFT_SIGN_BEFORE, _DRIFT_SIGN_AFTER):
+        for match in pattern.finditer(clause):
+            key = 'word' if match.group('word') is not None else 'word_late'
+            start = match.start(key)
+            if start in found:
+                continue
+            found.add(start)
+            word = match.group(key)
+            sign = ('negative' if word.startswith('отрицательн') else
+                    'positive' if word.startswith('положительн') else 'zero')
+            negated = bool(re.search(r'\bне\s+(?:(?:явля\w*|был\w*|оказал\w*)\s+)?$', clause[:start]))
+            yield sign, negated
+
+
+def _validate_drift(text, context, errors, warnings):
+    """Проверяет распознаваемые утверждения о дрейфе, не весь смысл текста.
+
+    Связь между предложениями ограничена одним абзацем/строкой Markdown.
+    Неоднозначные числовые утверждения блокируются вместо угадывания источника.
+    """
+    current, historical = _drift_sources(context)
+    numeric_checked = 0
+    semantic_checked = 0
+    section_history = False
+    numeric_current = set()
+    qualitative_current = set()
+    unavailable_current = 0
+
+    def issue(code, message, evidence):
+        _add_issue(errors, code, message, evidence=evidence)
+
+    for line, in_history, activity_id, _ in _report_lines(text, context):
+        if _section_heading(line):
+            section_history = bool(_DRIFT_HISTORY_SCOPE.search(line)) and not _PROGRESSION_MARKER.search(line)
+            continue
+        clean = line.replace('**', '').replace('`', '').replace('\\_', '_')
+        previous = None  # (source_key, segment, reported_value)
+        pending = None   # (source_key, segment_id, declared_sign, negated)
+        # Точка в десятичной дроби/дате не разделяет предложения.
+        for clause in re.split(r'\.(?=\s|$)|[!?;]', clean):
+            clause = clause.strip()
+            if not clause:
+                continue
+            has_drift = bool(re.search(_DRIFT_ANCHOR, clause))
+            has_ef = bool(re.search(r'\bef\b|эффективност\w*|отношени\w*\s+мощности\s+к\s+чсс', clause))
+            history_claim = (section_history or (in_history and activity_id is not None and not isinstance(activity_id, tuple))
+                             or bool(_DRIFT_HISTORY_SCOPE.search(clause)))
+            if isinstance(activity_id, tuple) or _PROGRESSION_MARKER.search(clause) or (_DRIFT_CURRENT_SCOPE.search(clause) and not _DRIFT_HISTORY_SCOPE.search(clause)):
+                history_claim = False
+            source_key = ('historical', activity_id) if history_claim else ('current', None)
+            sources = historical.get(activity_id, []) if history_claim else current
+            if previous is not None and previous[0] != source_key:
+                previous = None
+            if pending is not None and pending[0] != source_key:
+                pending = None
+
+            # Историческая разница в п.п. проверяется прежним валидатором
+            # сравнений. Проценты абсолютного дрейфа к ней не относятся.
+            if has_drift and (_DRIFT_DIFF_LABEL.search(clause) or _DRIFT_PP.search(clause)):
+                if re.search(_NUMBER + r'\s*%', clause) and _DRIFT_DIFF_LABEL.search(clause):
+                    issue('drift_difference_unit_mismatch', 'Разница аэробного дрейфа должна быть выражена в процентных пунктах.', clause)
+                    previous = pending = None
+                    continue
+                if _DRIFT_PP.search(clause) and not re.search(_NUMBER + r'\s*%', clause):
+                    previous = pending = None
+                    continue
+
+            selected, explicit, unknown = _drift_select_segments(clause, sources, chronological=not history_claim)
+            if unknown and (has_drift or (has_ef and previous is not None)):
+                issue('drift_segment_attribution_mismatch', 'Указанный сегмент не найден однозначно в выбранном источнике.', clause)
+                selected = []
+            elif not explicit and previous is not None and previous[1] in sources:
+                selected = [previous[1]]
+            whole_scope = bool(_DRIFT_WHOLE_SCOPE.search(clause))
+            scope_negated = bool(_DRIFT_SCOPE_NEGATED.search(clause))
+            unavailable = bool(_DRIFT_UNAVAILABLE.search(clause))
+            matches = list(_DRIFT_NUMBER.finditer(clause)) or list(_DRIFT_NUMBER_REVERSE.finditer(clause))
+            signs = list(_drift_declared_signs(clause)) if has_drift else []
+            value = None
+            matched = None
+
+            if has_drift and whole_scope and not scope_negated and not (unavailable and not matches):
+                issue('drift_scope_mismatch', 'Дрейф сегмента нельзя переносить на всю тренировку.', clause)
+
+            if matches:
+                if not (explicit or previous is not None or re.search(r'сегмент\w*|\bsegment\b', clause)):
+                    issue('drift_scope_mismatch', 'Для абсолютного дрейфа необходимо указать сегмент, а не неуточнённый итог тренировки.', clause)
+                if len(matches) > 1 or (explicit and len(selected) != 1):
+                    issue('drift_segment_attribution_mismatch', 'Числовые утверждения о разных сегментах должны быть раздельными.', clause)
+                for match in matches:
+                    raw = match.group('value')
+                    value = _parse_number(raw)
+                    numeric_checked += 1
+                    valid = [s for s in selected if s[1] is not None]
+                    candidates = [s for s in valid if _drift_sign(s[1]) == _drift_sign(value)
+                                  and _difference_value_matches(raw, value, s[1])]
+                    if not valid:
+                        issue('drift_availability_mismatch', 'Для указанного источника дрейф не рассчитан или источник не установлен.', clause)
+                    elif not candidates:
+                        issue('drift_value_mismatch', 'Значение дрейфа не совпадает с выбранным источником.', clause)
+                        if any(s[1] is not None and _drift_sign(s[1]) == _drift_sign(value)
+                               and _difference_value_matches(raw, value, s[1]) for s in sources if s not in selected):
+                            issue('drift_segment_attribution_mismatch', 'Число относится к другому сегменту.', clause)
+                    elif len(candidates) != 1 or len(selected) != 1:
+                        issue('drift_segment_attribution_mismatch', 'Не указан однозначный сегмент для значения дрейфа.', clause)
+                    else:
+                        matched = candidates[0]
+                if pending is not None:
+                    _, pending_id, declared, negated = pending
+                    if (not explicit or pending_id in {s[0] for s in selected}) and ((_drift_sign(value) == declared) == negated):
+                        issue('drift_direction_mismatch', 'Словесное направление в предыдущей фразе противоречит знаку дрейфа.', clause)
+                    pending = None
+                if matched is not None:
+                    if not history_claim and not unknown and not whole_scope:
+                        numeric_current.add(matched[0])
+                    previous = (source_key, matched, value)
+                else:
+                    previous = None
+            elif has_drift and not unknown and len(selected) == 1 and selected[0][1] is not None:
+                matched = selected[0]
+                value = matched[1]
+                if explicit or previous is not None:
+                    previous = (source_key, matched, value)
+            elif not has_drift and has_ef and previous is not None and not explicit and not unknown:
+                _, matched, value = previous
+
+            if has_drift and _DRIFT_ZERO_CLAIM.search(clause) and not unavailable:
+                if len(selected) != 1 or selected[0][1] != 0:
+                    issue('drift_availability_mismatch', 'Отсутствие расчёта или ненулевой дрейф не означает нулевой дрейф.', clause)
+                else:
+                    semantic_checked += 1
+            if has_drift and unavailable:
+                if matches:
+                    issue('drift_availability_mismatch', 'Один и тот же расчёт не может быть одновременно недоступным и числовым.', clause)
+                elif whole_scope and not history_claim:
+                    semantic_checked += 1  # unified не рассчитывает дрейф всей тренировки
+                elif history_claim and not explicit and not sources:
+                    # Нет пригодного исторического источника для этого утверждения.
+                    # Не подменяем его наличием текущих сегментов.
+                    semantic_checked += 1
+                elif any(s[1] is not None for s in selected):
+                    issue('drift_availability_mismatch', 'Для указанного сегмента дрейф рассчитан.', clause)
+                elif not unknown:
+                    semantic_checked += 1
+                    if not history_claim:
+                        unavailable_current += 1
+
+            generic_limit = (not matches and not explicit and previous is None
+                             and bool(re.search(r'не доказыва|не означает|не свидетельств', clause)))
+            for declared, negated in signs:
+                if generic_limit:
+                    continue
+                if value is not None:
+                    if (_drift_sign(value) == declared) == negated:
+                        issue('drift_direction_mismatch', 'Словесное направление противоречит знаку аэробного дрейфа.', clause)
+                    else:
+                        semantic_checked += 1
+                        if not history_claim and not negated and matched is not None:
+                            qualitative_current.add(matched[0])
+                elif not negated:
+                    # Следующее предложение может сообщить числовой результат.
+                    # При отсутствии источника уже сейчас блокируем утверждение.
+                    issue('drift_availability_mismatch', 'Направление дрейфа не подтверждено выбранным источником.', clause)
+                if not matches and not generic_limit:
+                    pending = (source_key, matched[0] if matched is not None else None, declared, negated)
+
+            if value is not None and has_ef and (has_drift or previous is not None):
+                for match in _DRIFT_EF_DIRECTION.finditer(clause):
+                    word = match.group('direction')
+                    if re.search(r'\bне\s*$', clause[:match.start('direction')]):
+                        continue
+                    observed = ('zero' if word.startswith('не измен') else
+                                'negative' if word.startswith(('выше', 'увелич', 'повыс', 'вырос')) else 'positive')
+                    if observed != _drift_sign(value):
+                        issue('drift_ef_direction_mismatch', 'Изменение EF противоречит знаку аэробного дрейфа.', clause)
+                    else:
+                        semantic_checked += 1
+                # В данном контракте нет процента изменения EF между половинами.
+                if re.search(r'(?:\bef\b|эффективност\w*|отношени\w* мощности к чсс)[^;!?]{0,50}'
+                             r'(?:выше|ниже|вырос\w*|увелич\w*|сниз\w*|повыс\w*|уменьш\w*)\s+на\s+'
+                             + _NUMBER + r'\s*%', clause) and not history_claim:
+                    issue('drift_ef_change_not_supported', 'Процент дрейфа нельзя выдавать за процент изменения EF внутри сегмента.', clause)
+            if (matched is not None and matched[2] == 'partial'
+                    and _DRIFT_QUALITY_OVERSTATEMENT.search(clause)
+                    and not re.search(r'не (?:является|означает|позволяет|считается|доказывает)', clause)):
+                issue('drift_quality_overstatement', 'Неполное покрытие не позволяет объявлять измерение полностью достоверным.', clause)
+            if (has_ef and whole_scope and not scope_negated
+                    and re.search(r'повыс\w*|повыш\w*|сниз\w*|сниж\w*|улучш\w*|ухудш\w*|увелич\w*|уменьш\w*|вырос\w*|упал\w*|выше|ниже', clause)
+                    and (has_drift or previous is not None or re.search(r'половин\w*\s+тренировк', clause))):
+                issue('drift_scope_mismatch', 'Изменение EF внутри сегмента нельзя переносить на половину всей тренировки.', clause)
+            if has_drift or previous is not None:
+                for match in _DRIFT_FITNESS_INFERENCE.finditer(clause):
+                    if not _has_negation(clause, match.start()):
+                        issue('unsupported_fitness_claim', 'Дрейф не доказывает изменение формы или выносливости.', clause)
+    # Partial excerpts remain supported. Full reports must state every available
+    # current drift; qualitative claims cannot replace a measured number.
+    headings = [line.strip().lstrip('# ').replace('**', '').strip().rstrip(':')
+                for line in text.splitlines() if _section_heading(line.strip())]
+    full_report = (any(h.startswith('общая оценка') for h in headings)
+                   and any(h.startswith('физиологическая реакция') for h in headings))
+    required = qualitative_current | ({sid for sid, value, _ in current if value is not None} if full_report else set())
+    for sid, value, _ in current:
+        if sid in required and sid not in numeric_current:
+            issue('drift_numeric_claim_missing', f'Укажи числовой аэробный дрейф сегмента {sid}: {value:g}%.', str(sid))
+    if full_report and not any(value is not None for _, value, _ in current) and not unavailable_current:
+        issue('drift_unavailability_explanation_missing',
+              'Явно сообщи, что аэробный дрейф не рассчитан, и почему (нет пригодных сегментов или данные недостаточны).',
+              'aerobic.segments')
+    return numeric_checked, semantic_checked, len(numeric_current), unavailable_current
 
 
 def _recovery_checkpoint_count(context: dict[str, Any]) -> int | None:
@@ -381,8 +776,18 @@ def _validate_recovery(
             r"восстановлен\w*\s+отсутств\w*",
         )
         for pattern in patterns:
-            match = re.search(pattern, text)
-            if match:
+            for match in re.finditer(pattern, text):
+                # The grammatical subject is a measurement/checkpoint, not recovery.
+                before = text[max(0, match.start()-160):match.start()]
+                before = re.split(r"[.!?;\n]", before)[-1]
+                if re.search(r"(?:контрольн\w*\s+точ\w*|(?:пригодн\w*\s+)?данн\w*|измерени\w*|показател\w*)\s+(?:(?:для\s+)?(?:анализа|сравнения|оценки)\s+)?$", before):
+                    continue
+                after = text[match.end():match.end()+120]
+                # Inverted sentence: «для анализа восстановления отсутствуют
+                # подходящие сопоставимые контрольные точки».
+                if re.search(r"(?:для\s+)?(?:анализа|оценки|сравнения)\b", before) and re.match(
+                    r"\s+(?:(?:подходящ\w*|сопоставим\w*|пригодн\w*|необходим\w*)\s+)*(?:контрольн\w*\s+точ\w*|данн\w*|измерени\w*)\b", after):
+                    continue
                 _add_issue(
                     errors,
                     "recovery_absence_claim_without_measurement",
@@ -558,7 +963,7 @@ def _validate_null_backed_claims(
 # абсолютных показателей всей тренировки.
 _HISTORY_MARKER = re.compile(r"аналог|сравнен|сравнива|сравнительн|истори|предыдущ\w*\s+(?:трен|занят)|прошл\w*\s+трен")
 _DELTA_MARKER = re.compile(r"разниц|различ|минус|выше|ниже|больше|меньше|повыш|сниж|сниз|увелич|уменьш|вырос|упал|прирост")
-_METRIC_LABEL = re.compile(r"мощност\w*|\bpower\b|\bчсс\b|пульс\w*|heart\s+rate|\bef\b|эффективност\w*|дрейф|\bdrift\b")
+_METRIC_LABEL = re.compile(r"мощност\w*|\bpower\b|\bчсс\b|пульс\w*|heart\s+rate|\bef\b|\bкпд\b|эффективност\w*|дрейф|\bdrift\b")
 _METRIC_FIELDS = {
     "power": ("power_difference_watts", "average_power_difference_watts", "average_power_watts"),
     "heart_rate": ("heart_rate_difference_bpm", "average_heart_rate_difference_bpm", "average_heart_rate_bpm"),
@@ -595,6 +1000,50 @@ def _historical_rows(context):
                 yield row, f"{section}.{key}.{index}", kind
 
 
+_PROGRESSION_MARKER = re.compile(r'внутритренировочн\w*\s+сравнен|сравнен\w*\s+внутри\s+тренировк|\bprogression\b|within_workout_progression')
+
+
+def _section_heading(line):
+    if re.match(r'^#{1,6}\s+', line):
+        return True
+    # Bold section names, not every bold table label (e.g. "Конкретные
+    # различия" must retain the preceding historical analogue).
+    bold = re.fullmatch(r'\*\*([^*]+)\*\*\s*:?\s*', line)
+    if not bold:
+        return False
+    label = bold.group(1).strip().rstrip(':')
+    return bool(re.match(r'общая оценка|выполнение задания|физиологическая реакция|'
+                         r'сравнение с историей|аэробное сравнение|интервальное сравнение|'
+                         r'восстановление$|вывод тренера|ограничения$|'
+                         r'внутритренировочное сравнение|сравнение внутри тренировки|историческ\w*\s+(?:аэробн\w*\s+)?сравнени', label)
+                or _PROGRESSION_MARKER.search(label))
+
+
+def _progression_ids(line, context):
+    ids = []
+    clean = line.replace('`', '').replace('\\_', '_')
+    raw_ids = set(re.findall(r'\b(?:aerobic|seg|segment)[_-][a-z0-9_-]+\b', clean)) - {'segment_id'}
+    for seg in (context.get('aerobic') or {}).get('segments') or []:
+        sid = seg.get('segment_id')
+        if sid and re.search(r'(?<!\w)' + re.escape(str(sid).lower()) + r'(?!\w)', clean):
+            ids.append(sid)
+    if raw_ids - {str(sid).lower() for sid in ids}:
+        return ()  # unknown explicit segment: do not inherit an older pair
+    return tuple(ids) if ids else None
+
+
+def _progression_orientation(line, ids):
+    """Explicit `later_id минус baseline_id` must preserve the direction."""
+    if len(ids) != 2:
+        return None
+    clean = line.replace('`', '').replace('**', '').replace('\\_', '_')
+    for first, second in (ids, ids[::-1]):
+        if re.search(r'(?<!\w)' + re.escape(str(first).lower()) + r'\s+минус\s+'
+                     + re.escape(str(second).lower()) + r'(?!\w)', clean):
+            return (first, second)
+    return None
+
+
 def _report_lines(text, context):
     """Сохраняет область раздела и однозначно названный исторический аналог.
 
@@ -612,11 +1061,42 @@ def _report_lines(text, context):
     section_history = False
     selected = None
     delta_table = False
+    progression = False
+    progression_ids = ()
+    progression_orientation = None
     for raw in text.splitlines():
         line = raw.strip()
         if not line:
             continue
-        heading = bool(re.match(r"^#{1,6}\s+", line))
+        heading = _section_heading(line)
+        clean_start = line.lstrip('#* -').strip()
+        if _PROGRESSION_MARKER.match(clean_start) or (heading and _PROGRESSION_MARKER.search(line)):
+            progression = True
+            section_history = False
+            progression_ids = ()
+            progression_orientation = None
+            selected = None
+            delta_table = False
+        elif heading or (progression and re.match(r'^(?:\d+\.\s*)?(?:аналог|историческ\w*\s+аналог|сравнение с историей)\b', clean_start)):
+            progression = False
+            progression_ids = ()
+            progression_orientation = None
+            selected = None
+            delta_table = False
+        if progression:
+            ids = _progression_ids(line, context)
+            if ids is not None:
+                if ids != progression_ids:
+                    progression_orientation = None
+                progression_ids = ids
+                orientation = _progression_orientation(line, ids)
+                if orientation is not None:
+                    progression_orientation = orientation
+            if "|" not in line and re.search(r"различия|разницы|минус", line):
+                delta_table = True
+            # Distinct source key, never a historical activity ID.
+            yield line, True, ('progression', progression_ids, progression_orientation), delta_table
+            continue
         if heading:
             section_history = bool(_HISTORY_MARKER.search(line))
             selected = None
@@ -691,6 +1171,27 @@ def _statistic(text):
 def _sources_for_difference(context, activity_id, metric, statistic, pair_ids):
     if not activity_id:
         return []
+    if isinstance(activity_id, tuple) and activity_id[0] == 'progression':
+        ids, orientation = activity_id[1:]
+        if len(ids) != 2 or statistic not in (None, 'mean') or pair_ids:
+            return []
+        progression = (context.get('aerobic_history') or {}).get('within_workout_progression') or {}
+        field = {'power': 'average_power_watts', 'heart_rate': 'heart_rate_bpm',
+                 'efficiency': 'efficiency_change_percent', 'drift': 'drift_difference_pp'}[metric]
+        result = []
+        for index, row in enumerate(progression.get('comparisons') or []):
+            ref, cand = row.get('reference') or {}, row.get('candidate') or {}
+            pair = (ref.get('segment_id'), cand.get('segment_id'))
+            if set(pair) != set(ids) or (orientation is not None and orientation != pair):
+                continue
+            if metric in ('heart_rate', 'efficiency', 'drift') and (row.get('quality') or {}).get('heart_rate_comparable') is not True:
+                continue
+            if metric == 'drift' and row.get('drift_comparable') is not True:
+                continue
+            value = _number((row.get('differences') or {}).get(field))
+            if value is not None:
+                result.append((value, f'aerobic_history.within_workout_progression.comparisons.{index}.differences.{field}'))
+        return result
     interval_field, aerobic_field, pair_field = _METRIC_FIELDS[metric]
     result = []
     for row, path, kind in _historical_rows(context):
@@ -701,7 +1202,10 @@ def _sources_for_difference(context, activity_id, metric, statistic, pair_ids):
                 continue
             for index, pair in enumerate(row.get("pair_examples") or []):
                 ids = {str(pair.get("reference_effort_id")), str(pair.get("candidate_effort_id"))}
-                if not set(pair_ids).issubset(ids):
+                if len(pair_ids) == 2:
+                    if tuple(pair_ids) != (str(pair.get("reference_effort_id")), str(pair.get("candidate_effort_id"))):
+                        continue
+                elif len(pair_ids) != 1 or pair_ids[0] not in ids:
                     continue
                 if metric == "heart_rate" and (pair.get("quality") or {}).get("heart_rate_comparable") is not True:
                     continue
@@ -757,24 +1261,56 @@ def _validate_historical_sample_scope(text, context, errors, warnings):
         r"(?:на\s+основе|на\s+основании|по\s+результатам|исходя\s+из)\s+"
         + count + r"\s+(?:показанн\w*\s+)?(?:пример\w*|" + units + r")"
     )
-    for line, history, activity_id, _ in _report_lines(text, context):
-        if not history:
+    scoped_lines = []
+    for line, history, activity_id, delta in _report_lines(text, context):
+        if not history or isinstance(activity_id, tuple):
             continue
+        # Multiple explicitly dated counts on one line must not inherit one ID.
+        if len(_extract_report_dates(line, None)) > 1:
+            parts = re.split(r'\s+и\s+(?=\d+\s+(?:пар|сегмент|усили))|;\s*', line)
+            if len(parts) > 1:
+                for part in parts:
+                    dates = {d.isoformat() for d, _ in _extract_report_dates(part, None)}
+                    ids = {row['activity_id'] for row, _, kind in _historical_rows(context)
+                           if kind == 'interval' and str(row.get('start_date') or '')[:10] in dates}
+                    scoped_lines.append((part, next(iter(ids)) if len(ids) == 1 else None))
+                continue
+        scoped_lines.append((line, activity_id))
+    matched_count = re.compile(count + r'\s+(?:сопоставленн\w*\s+)?(?:пар\w*|усили[йяюеямх]*|сегмент\w*)\b(?=[^\n;]{0,90}(?:тренировк|аналог|\d{4}-\d{2}-\d{2}))')
+    hr_count = re.compile(r'(?:по|для|из)\s+' + count + r'\s+пар\w*\s+с\s+сопоставим\w*\s+чсс')
+    for line, activity_id in scoped_lines:
         clean = line.replace("**", "").replace("`", "")
         claims = [(m, "analyzed_pairs_count" if m.group("verb").startswith("проанализ")
                    else "matched_pairs_count") for m in direct.finditer(clean)]
         claims += [(m, "analyzed_pairs_count") for m in basis.finditer(clean)]
+        claims += [(m, "heart_rate_comparable_pairs") for m in hr_count.finditer(clean)]
+        for field, label in (
+            ('matched_pairs_count', r'сопоставленн\w*\s+(?:пар\w*|усили[йяюеямх]*|сегмент\w*)|matched_pairs_count'),
+            ('analyzed_pairs_count', r'проанализированн\w*\s+(?:пар\w*|усили[йяюеямх]*)|analyzed_pairs_count'),
+            ('heart_rate_comparable_pairs', r'пар\w*\s+с\s+сопоставим\w*\s+чсс|heart_rate_comparable_pairs'),
+        ):
+            claims += [(m, field) for m in re.finditer(r'(?:' + label + r')\s*[:=]\s*' + count + r'\b', clean)]
+        if not claims and re.search(r'сопоставим|сопоставлен|обнаружено|^\d+\s+', clean):
+            claims += [(m, "matched_pairs_count") for m in matched_count.finditer(clean)]
         for match, field in claims:
             reported = _parse_report_count(match.group("count"))
+            if field == 'matched_pairs_count' and re.search(r'\s+(?:с|по)\s+(?:сопоставим\w*\s+)?чсс\b', clean[match.end():match.end()+45]):
+                field = 'heart_rate_comparable_pairs'
             rows = [(row, path) for row, path, kind in _historical_rows(context)
                     if activity_id and row.get("activity_id") == activity_id and kind == "interval"]
+            if field == 'matched_pairs_count' and not rows and activity_id and any(r['activity_id'] == activity_id and k == 'aerobic' for r, _, k in _historical_rows(context)) and match.re is not direct:
+                continue
             if _has_negation(clean, match.start()) or len(rows) != 1 or reported is None:
                 _add_issue(warnings, "historical_sample_scope_not_verifiable",
                            "Не удалось однозначно определить утверждение или интервальный аналог.", evidence=line)
                 continue
             row, path = rows[0]
-            expected = _number(row.get(field))
-            source = f"{path}.{field}"
+            if field == 'heart_rate_comparable_pairs':
+                expected = _number((row.get('summary') or {}).get(field))
+                source = f"{path}.summary.{field}"
+            else:
+                expected = _number(row.get(field))
+                source = f"{path}.{field}"
             if expected is None or expected < 0 or not expected.is_integer():
                 _add_issue(warnings, "historical_sample_scope_not_verifiable",
                            "Не передан соответствующий счётчик Python.", evidence=line, source=source)
@@ -798,8 +1334,11 @@ def _difference_value_matches(raw, actual, expected):
 def _check_difference(context, activity_id, metric, raw, value, statistic, pair_ids, evidence, errors, warnings):
     sources = _sources_for_difference(context, activity_id, metric, statistic, pair_ids)
     if len(sources) != 1:
+        message = ("Не удалось однозначно установить пару сегментов, пригодность измерения или поле progression. Требуется ручная проверка."
+                   if isinstance(activity_id, tuple) else
+                   "Не удалось однозначно установить аналог, тип статистики или источник разницы. Требуется ручная проверка.")
         _add_issue(warnings, f"{metric}_difference_not_verifiable",
-                   "Не удалось однозначно установить аналог, тип статистики или источник разницы. Требуется ручная проверка.",
+                   message,
                    evidence=evidence)
         return 0
     expected, path = sources[0]
@@ -813,6 +1352,56 @@ def _check_difference(context, activity_id, metric, raw, value, statistic, pair_
     return 1
 
 
+def _ordered_historical_comparison(line, context, errors, warnings):
+    """Handle explicit ordered date list + two values per statistic.
+
+    Return None for other syntax; ambiguous dates/values remain blocking warnings.
+    Short dates resolve only to a unique historical activity in workout year.
+    """
+    if not re.search(r"\bvs\b", line) or "соответственно" not in line:
+        return None
+    date_list = re.search(r"\((\d{1,2}\.\d{1,2}(?:\.\d{4})?|\d{4}-\d{2}-\d{2})\s*(?:и|,)\s*(\d{1,2}\.\d{1,2}(?:\.\d{4})?|\d{4}-\d{2}-\d{2})\)", line)
+    if not date_list:
+        return None
+    year = str((context.get('workout') or {}).get('start_date') or '')[:4]
+    activities = []
+    for raw in date_list.groups():
+        try:
+            if '-' in raw:
+                day = date.fromisoformat(raw).isoformat()
+            else:
+                parts = raw.split('.')
+                day = date(int(parts[2] if len(parts) == 3 else year), int(parts[1]), int(parts[0])).isoformat()
+        except (ValueError, IndexError):
+            return None
+        matches = {r['activity_id'] for r, _, kind in _historical_rows(context)
+                   if kind in ('interval', 'aerobic') and str(r.get('start_date') or '')[:10] == day}
+        activities.append(next(iter(matches)) if len(matches) == 1 else None)
+    if None in activities or len(set(activities)) != 2:
+        return None
+    # Require explicit statistic and both units. Do not silently drop extra metrics.
+    tail = line[date_list.end():]
+    anchors = list(_METRIC_LABEL.finditer(tail))
+    claims = []
+    for i, anchor in enumerate(anchors):
+        metric = _metric_from_label(anchor.group())
+        suffix = tail[anchor.end():anchors[i+1].start() if i+1 < len(anchors) else len(tail)]
+        stat = _statistic(suffix.split(')', 1)[0])
+        unit = _UNITS[metric]
+        pair = re.search(r'(?P<a>' + _NUMBER + r')\s*' + unit + r'\s+vs\s+(?P<b>' + _NUMBER + r')\s*' + unit, suffix)
+        if pair and stat:
+            claims.append((metric, stat, pair.group('a'), pair.group('b')))
+        elif re.search(_NUMBER + r'\s*' + unit, suffix):
+            return None
+    if not claims or len(claims) != len(re.findall(r'\bvs\b', tail)) or len(re.findall(_NUMBER, tail)) != 2 * len(claims):
+        return None
+    checked = 0
+    for metric, stat, a, b in claims:
+        for activity, raw in zip(activities, (a, b)):
+            checked += _check_difference(context, activity, metric, raw, _parse_number(raw), stat, [], line, errors, warnings)
+    return checked
+
+
 def _validate_difference_signs(text, context, errors, warnings):
     """Сверяет разницы только с однозначным аналогом и конкретным полем.
 
@@ -820,11 +1409,51 @@ def _validate_difference_signs(text, context, errors, warnings):
     фразы и явно названные пары усилий. Не угадывает источник.
     """
     checked = 0
-    for line, history, activity_id, delta_table in _report_lines(text, context):
+    progression_checked = 0
+    def check(*args):
+        nonlocal progression_checked
+        count = _check_difference(*args)
+        if isinstance(args[1], tuple):
+            progression_checked += count
+            return 0
+        return count
+
+    active_pair = []
+    pair_activity = None
+    pair_indent = None
+    # _report_lines strips indentation; a pair card is scoped by its explicit
+    # header and reset by a new heading, analogy, aggregate or comparison card.
+    raw_lines = (raw for raw in text.splitlines() if raw.strip())
+    for (line, history, activity_id, delta_table), raw_line in zip(_report_lines(text, context), raw_lines):
+        indent = len(raw_line) - len(raw_line.lstrip())
+        if not history or _section_heading(line) or activity_id != pair_activity:
+            active_pair = []
+            pair_indent = None
+            pair_activity = activity_id
+        elif active_pair and pair_indent is not None and indent <= pair_indent:
+            active_pair = []
+            pair_indent = None
         if not history:
             continue
         clean = line.replace("**", "").replace("`", "").replace("\\_", "_")
-        pair_ids = re.findall(r"\beffort_\d+\b", clean)
+        ordered = (_ordered_historical_comparison(clean, context, errors, warnings)
+                   if not isinstance(activity_id, tuple) and _HISTORY_MARKER.search(clean) else None)
+        if ordered is not None:
+            checked += ordered
+            active_pair = []
+            continue
+        pair_ids = re.findall(r"\b(?:[a-z0-9]+_)*effort_\d+\b", clean)
+        if pair_ids and re.search(r'\bvs\b', clean) and len(pair_ids) != 2:
+            pair_ids = ['__invalid_pair__']
+        if pair_ids:
+            active_pair = pair_ids if len(pair_ids) == 2 and activity_id and not isinstance(activity_id, tuple) else []
+            pair_indent = indent if re.match(r'^\s*(?:[-*+]\s+|\d+\.\s+)', raw_line) else None
+        elif re.search(r'^(?:[\s*+-]*)(?:сравнение|аналог|тренировка|дата|агрегат|сводка|общие выводы|всего|примеры сравнений)', clean):
+            active_pair = []
+        elif active_pair and re.search(r'^(?:[\s*+-]*)(?:различия|разница|средняя мощность|средняя чсс|мощность|чсс)\b', clean):
+            pair_ids = active_pair
+        elif active_pair and not re.search(r'^(?:[\s*+-]*)(?:качество|примечание|ограничения)\b', clean):
+            active_pair = []
         if "|" in clean:
             cells = [c.strip() for c in clean.strip("|").split("|")]
             if len(cells) < 2:
@@ -835,6 +1464,10 @@ def _validate_difference_signs(text, context, errors, warnings):
                 continue
             metric = _metric_from_label(match.group())
             value_cell = cells[1]
+            if metric == "drift" and re.search(_NUMBER + r"\s*%", value_cell):
+                # Абсолютный дрейф сегмента (или ошибочная единица разницы)
+                # проверяется в _validate_drift, а не как историческая разница.
+                continue
             number = re.search(_NUMBER, value_cell)
             if not number:
                 continue
@@ -844,14 +1477,20 @@ def _validate_difference_signs(text, context, errors, warnings):
                 _add_issue(warnings, f"{metric}_historical_value_scope_ambiguous",
                            "Неясно, является ли значение абсолютным показателем или разницей.", evidence=line)
                 continue
-            checked += _check_difference(context, activity_id, metric, raw, _parse_number(raw), statistic, pair_ids, line, errors, warnings)
+            checked += check(context, activity_id, metric, raw, _parse_number(raw), statistic, pair_ids, line, errors, warnings)
             if len(cells) > 2:
                 for bound in re.finditer(r"(?P<label>мин(?:imum)?|макс(?:imum)?|min|max)\s*[:=]\s*(?P<value>" + _NUMBER + r")", cells[2]):
                     stat = "minimum" if bound.group("label").startswith(("мин", "min")) else "maximum"
                     raw_bound = bound.group("value")
-                    checked += _check_difference(context, activity_id, metric, raw_bound, _parse_number(raw_bound), stat, pair_ids, line, errors, warnings)
+                    checked += check(context, activity_id, metric, raw_bound, _parse_number(raw_bound), stat, pair_ids, line, errors, warnings)
             continue
 
+        # «Дрейф эффективности» — единый показатель, не процент изменения EF.
+        clean = re.sub(r"дрейф\w*\s+эффективност\w*", "дрейф", clean)
+        if pair_ids:
+            for date_pattern in _DATE_PATTERNS:
+                clean = date_pattern.sub(" ", clean)
+        clean = re.sub(r"\bкпд\s*\(\s*ef\s*\)|\bef\s*\(\s*кпд\s*\)", "ef", clean)
         anchors = list(_METRIC_LABEL.finditer(clean))
         for index, anchor in enumerate(anchors):
             metric = _metric_from_label(anchor.group())
@@ -868,7 +1507,7 @@ def _validate_difference_signs(text, context, errors, warnings):
             before = suffix[:match.start()]
             after = suffix[match.end():match.end() + 30]
             nearby = prefix + anchor.group() + before + after
-            if not (_DELTA_MARKER.search(nearby) or raw.startswith(("+", "-"))):
+            if not (_DELTA_MARKER.search(nearby) or (metric == "efficiency" and re.search(r"изменени", nearby)) or raw.startswith(("+", "-"))):
                 _add_issue(warnings, f"{metric}_historical_value_scope_ambiguous",
                            "Историческое числовое утверждение не привязано к однозначному типу показателя.", evidence=line)
                 continue
@@ -884,19 +1523,28 @@ def _validate_difference_signs(text, context, errors, warnings):
             if negative and positive:
                 _add_issue(warnings, f"{metric}_difference_direction_ambiguous", "В одной фразе несколько направлений изменения.", evidence=line)
                 continue
+            if pair_ids and ((negative and raw.startswith('+')) or (positive and raw.startswith('-'))):
+                _add_issue(errors, f"{metric}_difference_sign_mismatch", "Знак числа противоречит направлению изменения в паре усилий.", evidence=line)
+                continue
             if not raw.startswith(("+", "-")):
                 if negative:
                     value = -abs(value)
                 elif positive:
                     value = abs(value)
-            statistic = _statistic(prefix + anchor.group() + before + after)
-            if pair_ids and statistic is None:
-                # В примере усилия проверяем пару, а не сводку всех пар.
-                pass
+            statistic = _statistic(prefix + anchor.group() + before + re.split(r'\s*\(?(?:медиан|median|минимальн|максимальн)\w*\s', after, maxsplit=1)[0])
+            if pair_ids and not re.search(r'медиан|минимальн|максимальн|\bmean\b|\bmedian\b|по всем|в среднем|средн\w*\s+(?:разниц|различ)', prefix + anchor.group() + before + after):
+                statistic = None
             elif not pair_ids and statistic is None and re.search(r"среднее\s+(?:различие|разница)", prefix):
                 statistic = "mean"
-            checked += _check_difference(context, activity_id, metric, raw, value, statistic, pair_ids, line, errors, warnings)
-    return checked
+            checked += check(context, activity_id, metric, raw, value, statistic, pair_ids, line, errors, warnings)
+            if not pair_ids and not isinstance(activity_id, tuple):
+                extra_pattern = r'\(\s*(?P<stat>медиан\w*|median|минимальн\w*|максимальн\w*)\s*[:=]?\s*(?P<value>' + _NUMBER + r')\s*' + _UNITS[metric] + r'\s*\)'
+                for extra in re.finditer(extra_pattern, suffix[match.end():]):
+                    extra_stat = _statistic(extra.group('stat'))
+                    if extra_stat:
+                        extra_raw = extra.group('value')
+                        checked += check(context, activity_id, metric, extra_raw, _parse_number(extra_raw), extra_stat, [], line, errors, warnings)
+    return checked, progression_checked
 
 
 def validate_workout_report(report: str, context: dict[str, Any]) -> dict[str, Any]:
@@ -942,14 +1590,8 @@ def validate_workout_report(report: str, context: dict[str, Any]) -> dict[str, A
 
     checks: dict[str, int] = {}
 
-    checks["ftp_numeric_claims"] = _validate_labeled_number(
-        text, context,
-        pattern=re.compile(rf"\b(?:ftp(?!\s*/\s*кг)|функциональн\w+\s+порог\w*)\D{{0,60}}(?P<value>{_NUMBER})(?![\d.,])(?!\s*(?:вт\s*/\s*кг|w\s*/\s*kg|кг))\s*(?:вт|w)?", re.IGNORECASE),
-        field_names={"ftp"},
-        label="ftp",
-        errors=errors,
-        warnings=warnings,
-        absolute_tolerance=1.0,
+    checks["ftp_numeric_claims"], checks["ftp_average_power_percent_claims"] = _validate_ftp(
+        text, context, errors, warnings
     )
 
     absolute_text = _absolute_metric_text(text, context)
@@ -976,11 +1618,12 @@ def validate_workout_report(report: str, context: dict[str, Any]) -> dict[str, A
         path_contains_any={"load_profile"},
     )
 
-    checks["drift_numeric_claims"] = _validate_drift(
+    (checks["drift_numeric_claims"], checks["drift_semantic_claims"],
+     checks["drift_current_numeric_segments"], checks["drift_current_unavailability_claims"]) = _validate_drift(
         text, context, errors, warnings
     )
 
-    checks["historical_difference_signs"] = _validate_difference_signs(
+    (checks["historical_difference_signs"], checks["within_workout_difference_claims"]) = _validate_difference_signs(
         text, context, errors, warnings
     )
 
