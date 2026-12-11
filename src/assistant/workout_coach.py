@@ -8,7 +8,7 @@ from src.assistant.workout_report_validator import (
 )
 
 from src.assistant.llm import (
-    ask_gemma,
+    ask_gemma, ask_gemma_structured,
 )
 
 from src.assistant.workout_context import (
@@ -426,11 +426,17 @@ def validate_and_repair_workout_report(report, context, question=None):
 def analyze_workout_with_gemma(
     unified_result,
     question=None,
+    *,
+    report_mode="hybrid",
 ):
     """
     Формирует тренерский отчёт
     по уже подготовленной аналитике.
     """
+    if report_mode not in {"legacy", "hybrid"}:
+        raise ValueError("report_mode must be legacy or hybrid")
+    if report_mode == "hybrid":
+        return analyze_workout_with_hybrid_report(unified_result, question=question)
     started = perf_counter()
     context = build_workout_llm_context(
         unified_result
@@ -522,12 +528,38 @@ def analyze_workout_with_gemma(
     }
 
 
+def analyze_workout_with_hybrid_report(unified_result, question=None):
+    """Основной гибридный маршрут; legacy доступен только явно."""
+    from src.assistant.workout_report_facts import build_workout_report_facts
+    from src.assistant.workout_report_assembler import generate_hybrid_workout_report
+
+    started = perf_counter()
+    context = build_workout_llm_context(unified_result)
+    context_seconds = perf_counter() - started
+    facts_started = perf_counter()
+    registry = build_workout_report_facts(context)
+    facts_seconds = perf_counter() - facts_started
+    from src.assistant.workout_report_llm_contract import build_coaching_schema
+    def structured_call(prompt):
+        return ask_gemma_structured(prompt, build_coaching_schema(registry))
+    result = generate_hybrid_workout_report(registry, structured_call, question=question)
+    result["report_timings_seconds"].update(context=context_seconds, facts=facts_seconds,
+                                            total=perf_counter() - started)
+    status = context.get("status") or {}
+    return {**result, "status": "ok" if registry["report_available"] else "insufficient_data",
+            "analysis_status": status.get("status"), "context": context,
+            "facts_registry": registry, "report_mode": "hybrid",
+            **({} if registry["report_available"] else {"reason": "workout_analysis_unavailable"})}
+
+
 def analyze_registered_athlete_with_gemma(
     athlete_id,
     days=30,
     fallback_ftp=None,
     max_aerobic_workouts=5,
     question=None,
+    *,
+    report_mode="hybrid",
 ):
     """
     Сквозной анализ последней тренировки
@@ -536,6 +568,8 @@ def analyze_registered_athlete_with_gemma(
     Загрузка данных -> Python-аналитика
     -> подготовка контекста -> Gemma.
     """
+    if report_mode not in {"legacy", "hybrid"}:
+        raise ValueError("report_mode must be legacy or hybrid")
     unified_result = (
         analyze_registered_athlete_workout_unified(
             athlete_id=athlete_id,
@@ -550,10 +584,11 @@ def analyze_registered_athlete_with_gemma(
         )
     )
 
+    # Передаём выбранный режим явно: оба публичных входа имеют hybrid по умолчанию.
     result = analyze_workout_with_gemma(
         unified_result=unified_result,
-
         question=question,
+        report_mode=report_mode,
     )
 
     return {

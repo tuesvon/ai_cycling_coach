@@ -1,5 +1,5 @@
 """LLM transport. No network activity at import; environment overrides .env."""
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 import os
 from pathlib import Path
@@ -134,10 +134,12 @@ def _seconds(data, key):
     return value / 1e9 if isinstance(value, (int, float)) and value >= 0 else None
 
 
-def ollama_chat(config, messages, *, keep_alive=None):
+def ollama_chat(config, messages, *, keep_alive=None, response_schema=None):
     payload = {'model': config.model, 'messages': messages, 'stream': False,
                'think': config.thinking, 'options': {'temperature': config.temperature,
                'num_ctx': config.context_length, 'num_predict': config.max_output_tokens}}
+    if response_schema is not None:
+        payload['format'] = response_schema
     if keep_alive is not None:
         payload['keep_alive'] = keep_alive
     headers = {'Authorization': f'Bearer {config.api_key}'}
@@ -204,3 +206,16 @@ def generate_llm(message, system_prompt=None, *, config=None, keep_alive=None):
 def ask_gemma(message, system_prompt=None):
     """Backward-compatible entry point for all existing coach modules."""
     return generate_llm(message, system_prompt).text
+
+
+def ask_gemma_structured(message, response_schema, *, config=None):
+    """Dedicated native structured route; never silently retry another provider."""
+    config = load_llm_config() if config is None else config
+    if not isinstance(message, str) or not message.strip() or not isinstance(response_schema, dict):
+        raise LLMError('Invalid structured request')
+    if config.provider != 'ollama':
+        raise LLMError('Structured coaching requires native Ollama provider')
+    config = replace(config, temperature=0.0, thinking=False)
+    messages = [{'role': 'system', 'content': 'Return only the JSON object matching the supplied schema.'},
+                {'role': 'user', 'content': message}]
+    return ollama_chat(config, messages, response_schema=response_schema).text
