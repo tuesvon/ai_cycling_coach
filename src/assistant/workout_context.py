@@ -974,6 +974,52 @@ def normalize_completeness(completeness):
     return result
 
 
+def compact_variable_aerobic_analysis(analysis):
+    """19.7: bounded summaries only; never forward FIT samples or internal windows."""
+    from copy import deepcopy
+    if not isinstance(analysis, dict) or analysis.get("method") != "variable_aerobic_windows_v1":
+        return {}
+    def fields(data, keys):
+        return deepcopy(select_fields(data, keys.split()))
+    def rows(data, key):
+        value = data.get(key, []) if isinstance(data, dict) else []
+        return [r for r in value if isinstance(r, dict)] if isinstance(value, list) else []
+    comparison_fields = (
+        "status matched_pairs_count minimum_pairs_count cadence_comparable_pairs_count "
+        "mean_power_difference_watts mean_absolute_power_difference_watts mean_heart_rate_difference_bpm mean_window_efficiency_change_percent "
+        "mean_previous_power_difference_watts mean_accumulated_work_difference_kj mean_cadence_difference_rpm "
+        "limitations blockers comparison_policy observed_prefix_pairs_count"
+    )
+    bursts = analysis.get("bursts") or {}
+    return {
+        **fields(analysis, "status method limitations"),
+        "diagnostics": fields(analysis.get("diagnostics"),
+            "raw_records_count indexed_records_count aligned_seconds_count dropped_records_count "
+            "unaligned_records_count observed_span_seconds missing_timestamp_seconds power_seconds "
+            "missing_power_seconds heart_rate_seconds cadence_seconds power_coverage_ratio "
+            "heart_rate_coverage_ratio cadence_coverage_ratio"),
+        "summary": fields(analysis.get("summary"),
+            "average_power_watts normalized_power_watts np_ap_percent mechanical_work_kj power_cv_percent "
+            "coasting_seconds coasting_ratio below_aerobic_seconds aerobic_range_seconds above_aerobic_seconds "
+            "above_aerobic_runs_count short_above_aerobic_runs_count high_intensity_seconds"),
+        "bursts": {**fields(bursts, "high_intensity_runs_count short_bursts_count sustained_efforts_count "
+            "isolated_high_power_runs_count unbounded_effort_runs_count omitted_short_examples_count"),
+            "examples": [{**fields(row, "start_offset_seconds duration_seconds average_power_watts peak_power_watts "
+                "previous_power_watts since_previous_short_seconds heart_rate_before_bpm heart_rate_during_bpm"),
+                "checkpoints": [fields(c, "seconds_after power_watts heart_rate_bpm") for c in rows(row, "checkpoints")]}
+                for row in rows(bursts, "examples")]},
+        "windows_summary": fields(analysis.get("windows_summary"), "status window_seconds previous_seconds "
+            "eligible_power_windows_count physiology_windows_count eligible_power_seconds paired_seconds "
+            "eligible_pair_coverage_ratio average_paired_power_watts average_heart_rate_bpm paired_power_to_hr_ratio rejected_window_counts window_mode strict_physiology_windows_count"),
+        "within_workout": fields(analysis.get("within_workout"), comparison_fields+" early_windows_count late_windows_count"),
+        "history_summary": fields(analysis.get("history_summary"), "period_days candidate_workouts_count compared_workouts_count "
+            "blocked_workouts_count insufficient_workouts_count comparable_workouts_count returned_workouts_count "
+            "omitted_workouts_count skipped_reason_counts"),
+        "history": [fields(row, comparison_fields+" activity_id start_date candidate_ftp ftp_source reference_windows_count "
+            "candidate_windows_count") for row in rows(analysis, "history")],
+    }
+
+
 def build_workout_llm_context(unified_result):
     """
     Подготавливает компактный контекст
@@ -1085,6 +1131,10 @@ def build_workout_llm_context(unified_result):
         "aerobic_history": compact_aerobic_history(
             aerobic_history
         ),
+
+        **({"variable_aerobic": compact_variable_aerobic_analysis(analysis["variable_aerobic_analysis"])}
+           if isinstance(analysis.get("variable_aerobic_analysis"), dict)
+           and analysis["variable_aerobic_analysis"].get("method") == "variable_aerobic_windows_v1" else {}),
 
         "completeness": completeness,
 

@@ -1602,7 +1602,28 @@ def analyze_latest_workout_unified(
 
     result["aerobic_history"] = aerobic_history
 
-    # 5. Оценка полноты аналитики.
+    # 19.7: независимая дополнительная методика переменной нагрузки.
+    # Не заменяет классические сегменты, дрейф, их историю или критерии качества.
+    from src.analytics.variable_aerobic_analysis import build_variable_aerobic_analysis
+
+    variable_history = []
+    for activity in history:
+        activity_id = activity["id"]
+        historical_ftp_info = resolve_workout_ftp(activity, fallback_ftp=fallback_ftp)
+        variable_history.append({
+            "activity_id": activity_id,
+            "start_date": activity.get("start_date"),
+            "ftp": historical_ftp_info.get("ftp"),
+            "ftp_source": historical_ftp_info.get("source"),
+            "conditions": extract_workout_conditions(activity),
+            "records": selected_records.get(activity_id),
+        })
+    result["variable_aerobic_analysis"] = build_variable_aerobic_analysis(
+        latest_records, ftp, conditions, variable_history,
+        reference_activity_id=latest_id, reference_start_date=latest_date, days=days,
+    )
+
+    # 5. Оценка полноты классической аналитики (существующий контракт).
 
     structural_signature = structural.get(
         "latest_signature"

@@ -37,8 +37,11 @@ def build_workout_coach_prompt(
     if not question:
         question = DEFAULT_WORKOUT_QUESTION
 
+    # 19.7 uses only the evidence-bound hybrid route. The explicit legacy
+    # route retains its original numeric scope and validation contract.
+    legacy_context = {key: value for key, value in context.items() if key != "variable_aerobic"}
     context_json = json.dumps(
-        context,
+        legacy_context,
         ensure_ascii=False,
         separators=(",", ":"),
         default=str,

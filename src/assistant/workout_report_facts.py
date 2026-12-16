@@ -51,7 +51,7 @@ _SIGNED_FIELDS = frozenset({
     "cadence_difference_rpm",
 })
 _NONNEGATIVE_PERCENT_FIELDS = frozenset({
-    "average_power_ftp_percent", "ftp_percent", "average_ftp_percent",
+    "average_power_ftp_percent", "ftp_percent", "average_ftp_percent", "np_ap_percent",
     "power_cv_percent", "mean_absolute_relative_error_percent",
     "execution_ratio_percent", "within_target_percent", "duration_difference_percent",
     "half_power_difference_percent", "paired_half_power_difference_percent",
@@ -601,6 +601,99 @@ def _relative_power(root):
     root.facts.append(fact)
 
 
+def _variable_comparison(node, direction):
+    node.fields("status comparison_policy")
+    if "observed_prefix_pairs_count" in node.data:
+        node.fields("observed_prefix_pairs_count", "count", "power hr")
+    node.fields("limitations blockers", "labels")
+    node.fields("matched_pairs_count cadence_comparable_pairs_count early_windows_count late_windows_count "
+                "reference_windows_count candidate_windows_count", "count", "power hr")
+    node.fields("minimum_pairs_count", "count")
+    count, minimum = node.data.get("matched_pairs_count"), node.data.get("minimum_pairs_count")
+    valid = (node.data.get("status") == "partial" and type(count) is int and type(minimum) is int
+             and count >= minimum >= 3 and not node.data.get("blockers"))
+    delta = node.tagged(direction=direction, statistic="mean",
+        sample_size=count if type(count) is int and count >= 0 else None,
+        sample_size_path=_pointer(node.path, "matched_pairs_count"))
+    for key, unit, sensors in (
+        ("mean_power_difference_watts", "watt", "power hr"),
+        ("mean_heart_rate_difference_bpm", "bpm", "power hr"),
+        ("mean_window_efficiency_change_percent", "percent", "power hr"),
+        ("mean_previous_power_difference_watts", "watt", "power hr"),
+        ("mean_accumulated_work_difference_kj", "kilojoule", "power hr"),
+        ("mean_cadence_difference_rpm", "rpm", "power hr"),
+    ):
+        delta.field(key, unit, sensors, invalid_reason=None if valid else "insufficient_variable_pairs")
+    node.tagged(statistic="mean", sample_size=count if type(count) is int and count >= 0 else None,
+        sample_size_path=_pointer(node.path, "matched_pairs_count")).field(
+        "mean_absolute_power_difference_watts", "watt", "power hr",
+        invalid_reason=None if valid else "insufficient_variable_pairs")
+
+
+def _variable_aerobic(node):
+    """19.7 evidence registry: independent from stable drift and existing history."""
+    node = node.limited(node.data.get("limitations"))
+    node.fields("status method")
+    node.fields("limitations", "labels")
+    diagnostics = node.at("diagnostics").tagged(scope="variable_fit_diagnostics")
+    diagnostics.fields("raw_records_count indexed_records_count aligned_seconds_count dropped_records_count "
+                       "unaligned_records_count", "count")
+    diagnostics.fields("observed_span_seconds missing_timestamp_seconds cadence_seconds", "second")
+    diagnostics.fields("power_seconds missing_power_seconds", "second", "power")
+    diagnostics.fields("heart_rate_seconds", "second", "hr")
+    diagnostics.fields("power_coverage_ratio", "ratio", "power")
+    diagnostics.fields("heart_rate_coverage_ratio", "ratio", "hr")
+    diagnostics.fields("cadence_coverage_ratio", "ratio")
+    profile = node.at("summary").tagged(scope="variable_workload")
+    profile.fields("average_power_watts normalized_power_watts", "watt", "power")
+    profile.fields("np_ap_percent power_cv_percent", "percent", "power")
+    profile.fields("mechanical_work_kj", "kilojoule", "power")
+    profile.fields("coasting_seconds below_aerobic_seconds aerobic_range_seconds above_aerobic_seconds high_intensity_seconds", "second", "power")
+    profile.fields("coasting_ratio", "ratio", "power")
+    profile.fields("above_aerobic_runs_count short_above_aerobic_runs_count", "count", "power")
+    bursts = node.at("bursts").tagged(scope="variable_burst_summary")
+    bursts.fields("high_intensity_runs_count short_bursts_count sustained_efforts_count isolated_high_power_runs_count "
+                  "unbounded_effort_runs_count omitted_short_examples_count", "count", "power")
+    for row in bursts.rows("examples"):
+        row = row.tagged(scope="variable_burst")
+        row.fields("start_offset_seconds duration_seconds since_previous_short_seconds", "second", "power")
+        row.fields("average_power_watts peak_power_watts previous_power_watts", "watt", "power")
+        row.fields("heart_rate_before_bpm heart_rate_during_bpm", "bpm", "power hr")
+        for checkpoint in row.rows("checkpoints"):
+            checkpoint = checkpoint.tagged(scope="variable_burst_checkpoint", checkpoint_seconds=checkpoint.data.get("seconds_after"))
+            checkpoint.fields("seconds_after", "second")
+            checkpoint.fields("power_watts", "watt", "power")
+            checkpoint.fields("heart_rate_bpm", "bpm", "power hr")
+    windows = node.at("windows_summary").tagged(scope="variable_aerobic_window_summary")
+    windows.fields("status")
+    if "window_mode" in windows.data:
+        windows.fields("window_mode")
+        windows.fields("strict_physiology_windows_count", "count", "power hr")
+    windows.fields("window_seconds previous_seconds", "second")
+    windows.fields("eligible_power_windows_count", "count", "power")
+    windows.fields("eligible_power_seconds", "second", "power")
+    windows.fields("physiology_windows_count", "count", "power hr")
+    windows.fields("paired_seconds", "second", "power hr")
+    windows.fields("eligible_pair_coverage_ratio", "ratio", "power hr")
+    count = windows.data.get("physiology_windows_count")
+    valid = windows.data.get("status") == "partial" and type(count) is int and count > 0
+    windows.field("average_paired_power_watts", "watt", "power hr", invalid_reason=None if valid else "no_eligible_variable_hr_windows")
+    windows.field("average_heart_rate_bpm", "bpm", "power hr", invalid_reason=None if valid else "no_eligible_variable_hr_windows")
+    windows.field("paired_power_to_hr_ratio", "watt_per_bpm", "power hr", invalid_reason=None if valid else "no_eligible_variable_hr_windows")
+    windows.counts("rejected_window_counts")
+    _variable_comparison(node.at("within_workout").tagged(scope="variable_within_workout"), _PROGRESSION)
+    hs = node.at("history_summary").tagged(scope="variable_history_coverage")
+    hs.fields("period_days", "day")
+    hs.fields("candidate_workouts_count compared_workouts_count blocked_workouts_count insufficient_workouts_count "
+              "comparable_workouts_count returned_workouts_count omitted_workouts_count", "count")
+    hs.counts("skipped_reason_counts")
+    for row in node.rows("history"):
+        row = _historical(row, "variable_historical_window_comparison").limited(row.data.get("limitations"), row.data.get("blockers"))
+        row.fields("activity_id start_date ftp_source")
+        row.fields("candidate_ftp", "watt")
+        _variable_comparison(row, _HISTORY)
+
+
 def build_workout_report_facts(context: dict) -> dict:
     """Extract v1 facts. Direct fact IDs are JSON Pointers relative to this snapshot."""
     if not isinstance(context, dict):
@@ -623,6 +716,8 @@ def build_workout_report_facts(context: dict) -> dict:
         _aerobic(root.at("aerobic").tagged(scope="aerobic_analysis"))
         _aerobic_history(root.at("aerobic_history").tagged(scope="aerobic_history"))
         _intervals(root.at("intervals").tagged(scope="interval_analysis"))
+        if root.at("variable_aerobic").data.get("method") == "variable_aerobic_windows_v1":
+            _variable_aerobic(root.at("variable_aerobic").tagged(scope="variable_aerobic"))
         _relative_power(root)
     return {
         "schema_version": SCHEMA_VERSION, "source_context_version": version,

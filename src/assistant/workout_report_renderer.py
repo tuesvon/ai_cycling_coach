@@ -52,6 +52,40 @@ STATUS.update({"indoor": "в помещении", "outdoor": "на улице", 
  "partial_interval_comparison": "интервальное сравнение ограничено", "aerobic_history_limited_or_unavailable": "аэробная история ограничена или недоступна"})
 LABELS["high_intensity"] = "высокая интенсивность"
 STATUS.update(LABELS)
+STATUS.update({
+    "mixed_sliding_v1": "скользящие окна с сопоставлением профиля нагрузки",
+    "mixed_sliding_profile_limited": "предварительное сопоставление переменных профилей; запаздывание ЧСС не устранено",
+    "mixed_excessive_intensity": "превышен допустимый объём интенсивной нагрузки",
+    "fit_records_removed_by_preparation": "часть исходных записей исключена при подготовке FIT",
+    "unaligned_fit_timestamps": "записи вне секундной шкалы",
+    "invalid_fit_timestamps": "некорректная шкала времени FIT",
+    "missing_fit_records": "нет FIT-записей", "missing_power_records": "нет пригодных записей мощности",
+    "invalid_or_missing_ftp": "FTP отсутствует или некорректен",
+    "incomplete_power_recording": "неполные записи мощности",
+    "heart_rate_ignored": "ЧСС исключена", "incomplete_heart_rate_recording": "неполные записи ЧСС",
+    "band_load_v1": "ограниченное сопоставление диапазонов нагрузки",
+    "band_load_limited": "предварительное сопоставление диапазонов нагрузки, не строгий профиль",
+    "observed_prefix_work_limited": "накопленная работа сопоставлена по наблюдаемым данным с пропусками, не полная работа",
+    "normalized_power_unavailable": "расчёт NP недоступен",
+    "no_eligible_variable_hr_windows": "нет пригодных парных окон мощности и ЧСС",
+    "variable_window_method_not_classical_drift": "оконный метод не является классическим аэробным дрейфом",
+    "heart_rate_lag_not_eliminated": "запаздывание ЧСС не устранено полностью",
+    "maximum_cardinality_matching": "максимальное количество непересекающихся пар среди допустимых связей; не оптимизация суммарной близости",
+    "greedy_variable_matching": "жадное сопоставление окон, без гарантии оптимума",
+    "within_workout_accumulated_load_differs": "накопленная нагрузка внутри тренировки различается",
+    "insufficient_variable_pairs": "недостаточно сопоставленных окон",
+    "incomplete_cadence_comparison": "неполная сопоставимость каденса",
+    "different_environment": "разные условия помещения и улицы", "unknown_environment": "неизвестные условия",
+    "different_power_meter": "разные измерители мощности", "different_temperature": "различается температура",
+    "invalid_or_duplicate_history_identity": "некорректная или повторная запись истории",
+    "outside_variable_history_period": "за пределами исторического периода",
+    "insufficient_current_variable_windows": "недостаточно окон текущей тренировки",
+    "incomplete_power": "неполное окно мощности", "average_outside_band": "средняя мощность вне рабочего диапазона",
+    "variable_outside_wide_band": "недостаточная доля мощности в расширенном диапазоне",
+    "high_power_inside_window": "высокая мощность в окне", "missing_previous_power": "неполные предыдущие записи мощности",
+    "recent_high_power": "недавняя высокая мощность", "missing_paired_heart_rate": "неполные парные записи ЧСС",
+    "paired_power_outside_band": "парная мощность вне рабочего диапазона",
+})
 AVAILABILITY = {"unavailable": "нет данных / расчёт недоступен", "excluded": "исключено из анализа", "invalid": "некорректное значение"}
 
 
@@ -255,6 +289,113 @@ def _target(index):
     return s
 
 
+def _variable_window_report(s, *, compact=False):
+    """Append independent 19.7 evidence; never present it as measured drift."""
+    index = s.index
+    p = "/variable_aerobic"
+    if p+"/status" not in index:
+        return
+    s.lines.append("### Дополнительная оценка переменной мощности")
+    s.add("Статус", p+"/status", status=True)
+    d = p+"/diagnostics"
+    q = p+"/summary"
+    w = p+"/windows_summary"
+    b = p+"/bursts"
+    mixed = _available(index, w+"/window_mode") == "mixed_sliding_v1"
+    if mixed:
+        s.add("Режим окон", w+"/window_mode", status=True)
+        s.add("Пригодные окна строгого режима", w+"/strict_physiology_windows_count")
+        s.lines.append("Допускаются ограниченные включения высокой мощности; сопоставляются текущий и предшествующий профили, без поправки ЧСС на запаздывание.")
+    if compact:
+        s.row(_labels(d, [("Покрытие мощности в наблюдаемом интервале FIT", "power_coverage_ratio"),
+                            ("Покрытие ЧСС", "heart_rate_coverage_ratio")]))
+        s.row(_labels(q, [("NP (расчёт по FIT)", "normalized_power_watts"), ("NP/AP", "np_ap_percent"),
+                          ("Наблюдаемая работа", "mechanical_work_kj"), ("Нулевая мощность", "coasting_ratio")]))
+        s.row(_labels(q, [("Время в рабочем диапазоне 55–75% FTP", "aerobic_range_seconds"),
+                          ("Время выше диапазона", "above_aerobic_seconds")]))
+        s.add("Короткие ограниченные с обеих сторон включения ≥95% FTP, 3–60 с", b+"/short_bursts_count")
+    else:
+        s.add("Метод", p+"/method")
+        s.row(_labels(d, [("Исходные записи", "raw_records_count"), ("Подготовленные записи", "indexed_records_count"),
+                          ("Записи на секундной шкале", "aligned_seconds_count"), ("Исключено при подготовке", "dropped_records_count"),
+                          ("Вне секундной шкалы", "unaligned_records_count")]))
+        s.row(_labels(d, [("Интервал от первой до последней записи (не полная длительность)", "observed_span_seconds"),
+                          ("Пропущенные секунды времени", "missing_timestamp_seconds"), ("Пригодные секунды мощности", "power_seconds"),
+                          ("Без пригодной мощности", "missing_power_seconds")]))
+        s.row(_labels(d, [("Покрытие мощности", "power_coverage_ratio"), ("Покрытие ЧСС", "heart_rate_coverage_ratio"),
+                          ("Покрытие каденса", "cadence_coverage_ratio")]))
+        s.row(_labels(q, [("Средняя мощность наблюдаемых записей", "average_power_watts"), ("NP (расчёт по FIT)", "normalized_power_watts"),
+                          ("NP/AP", "np_ap_percent"), ("CV мощности", "power_cv_percent"), ("Наблюдаемая работа", "mechanical_work_kj")]))
+        s.lines.append("NP — расчёт по 30-секундным скользящим средним без заполнения пропусков, NP/AP — отношение в процентах. Не значение с устройства.")
+        s.row(_labels(q, [("Нулевая мощность", "coasting_seconds"), ("Доля нулевой мощности среди пригодных записей", "coasting_ratio"),
+                          ("Ниже рабочего диапазона", "below_aerobic_seconds"), ("Рабочий диапазон 55–75% FTP", "aerobic_range_seconds"),
+                          ("Выше диапазона", "above_aerobic_seconds"), ("Высокая мощность ≥95% FTP", "high_intensity_seconds")]))
+        s.lines.append("Рабочий диапазон — фиксированный порог этой методики, не персональная настройка зон. Нулевая мощность сама по себе не доказывает движение накатом.")
+        s.row(_labels(q, [("Наблюдаемые выходы выше диапазона", "above_aerobic_runs_count"),
+                          ("Ограниченные с двух сторон выходы 3–60 с", "short_above_aerobic_runs_count")]))
+        s.row(_labels(b, [("Все наблюдаемые серии ≥95% FTP", "high_intensity_runs_count"), ("Короткие включения 3–60 с", "short_bursts_count"),
+                          ("Длительные включения >60 с", "sustained_efforts_count"), ("Отдельные всплески <3 с", "isolated_high_power_runs_count"),
+                          ("Неизвестны границы серии", "unbounded_effort_runs_count")]))
+        s.lines.append("Серии с пропущенной границей не классифицированы как короткие/длительные. Это обнаружение по мощности, не распознавание задания.")
+        for row in _rows(index, b+"/examples"):
+            s.row(_labels(row, [("Пример короткого включения, смещение от первой записи", "start_offset_seconds"),
+                ("длительность", "duration_seconds"), ("средняя мощность", "average_power_watts"), ("пик", "peak_power_watts"),
+                ("предыдущие 120 с, мощность", "previous_power_watts"), ("после предыдущего короткого включения", "since_previous_short_seconds")]))
+            s.row(_labels(row, [("ЧСС за 30 с до включения", "heart_rate_before_bpm"), ("ЧСС во время включения", "heart_rate_during_bpm")]))
+            for cp in _rows(index, row+"/checkpoints"):
+                s.row(_labels(cp, [("Наблюдение после окончания, секунд", "seconds_after"), ("мощность последних 10 с", "power_watts"),
+                                   ("ЧСС последних 10 с", "heart_rate_bpm")]))
+        s.add("Не показано примеров коротких включений", b+"/omitted_short_examples_count")
+        s.lines.append("Контрольные точки описывают наблюдаемую реакцию при известной мощности, не стандартизированную скорость восстановления.")
+    s.row(_labels(w, [("Пригодные окна мощности", "eligible_power_windows_count"), ("Окна с пригодной ЧСС", "physiology_windows_count"),
+                       ("Длительность окна", "window_seconds"), ("Парные секунды принятых окон", "paired_seconds")]))
+    s.row(_labels(w, [("Средняя парная мощность окон", "average_paired_power_watts"), ("Средняя парная ЧСС окон", "average_heart_rate_bpm"), ("Отношение мощности к ЧСС окон", "paired_power_to_hr_ratio")]))
+    if not compact:
+        s.add("Покрытие парными измерениями всех пригодных окон мощности", w+"/eligible_pair_coverage_ratio")
+        s.add("Предшествующий интервал для сопоставления профиля" if mixed else "Предшествующий интервал без высокой мощности", w+"/previous_seconds")
+        for key in _children(index, w+"/rejected_window_counts"):
+            s.add("Отсечённые окна — "+STATUS.get(key,key), w+"/rejected_window_counts/"+key)
+    v = p+"/within_workout"
+    s.row(_fields(v, [("Сопоставление поздних и ранних окон", "status", {"status": True})]) +
+          _labels(v, [("Пар", "matched_pairs_count"), ("Минимум для числового вывода", "minimum_pairs_count"),
+                      ("Средняя разница мощности", "mean_power_difference_watts"), ("Средняя разница ЧСС", "mean_heart_rate_difference_bpm"), ("Среднее изменение отношения мощности к ЧСС по парам", "mean_window_efficiency_change_percent")]))
+    if _available(index, v+"/comparison_policy") == "band_load_v1":
+        s.add("Метод сопоставления", v+"/comparison_policy", status=True)
+    if not compact:
+        s.row(_labels(v, [("Ранние окна", "early_windows_count"), ("Поздние окна", "late_windows_count"),
+                          ("Средняя абсолютная разница мощности", "mean_absolute_power_difference_watts"),
+                          ("Разница предыдущей мощности", "mean_previous_power_difference_watts"),
+                          ("Разница накопленной работы", "mean_accumulated_work_difference_kj"),
+                          ("Пар с каденсом", "cadence_comparable_pairs_count"), ("Разница каденса", "mean_cadence_difference_rpm")]))
+        s.add("Ограничения оконного сравнения", v+"/limitations")
+        h = p+"/history_summary"
+        s.row(_labels(h, [("Исторический период, дней", "period_days"), ("Кандидаты", "candidate_workouts_count"),
+                          ("Проанализировано", "compared_workouts_count"), ("Заблокировано по условиям", "blocked_workouts_count"),
+                          ("Недостаточно пар", "insufficient_workouts_count"), ("Пригодные аналоги", "comparable_workouts_count"),
+                          ("Не показано пригодных аналогов", "omitted_workouts_count")]))
+        for key in _children(index, h+"/skipped_reason_counts"):
+            s.add("Причина исключения из оконной истории (причины могут пересекаться) — "+STATUS.get(key,key), h+"/skipped_reason_counts/"+key)
+    history = _rows(index, p+"/history")
+    for row in history[:1] if compact else history:
+        s.row(_labels(row, [("Оконный исторический аналог", "start_date"), ("ID", "activity_id"), ("Пар", "matched_pairs_count"),
+                            ("Средняя разница мощности", "mean_power_difference_watts"), ("Средняя разница ЧСС", "mean_heart_rate_difference_bpm"), ("Среднее изменение отношения мощности к ЧСС по парам", "mean_window_efficiency_change_percent")]))
+        if not compact:
+            s.row(_labels(row, [("FTP аналога", "candidate_ftp"), ("Источник FTP аналога", "ftp_source"),
+                                ("Окна текущей тренировки", "reference_windows_count"), ("Окна аналога", "candidate_windows_count"),
+                                ("Пар с каденсом", "cadence_comparable_pairs_count"), ("Разница каденса", "mean_cadence_difference_rpm"),
+                                ("Разница предыдущей мощности", "mean_previous_power_difference_watts"),
+                                ("Разница накопленной работы", "mean_accumulated_work_difference_kj")]))
+        if _available(index, row+"/comparison_policy") == "band_load_v1":
+            s.add("Метод сопоставления", row+"/comparison_policy", status=True)
+            s.add("Пар с неполной накопленной работой", row+"/observed_prefix_pairs_count")
+        s.add("Ограничения оконного аналога", row+"/limitations")
+    if compact:
+        s.add("Пригодные оконные аналоги (подробности в полном отчёте)", p+"/history_summary/comparable_workouts_count")
+    else:
+        s.add("Ограничения метода", p+"/limitations")
+    s.lines.append("Разницы: поздние минус ранние окна или текущая тренировка минус историческая. Оконная оценка предварительная: это не классический аэробный дрейф и не доказательство изменения формы.")
+
+
 def _aerobic(index):
     s = _Section(index, "aerobic", "Физиологическая реакция и аэробный дрейф")
     s.add("Статус аэробного анализа", "/aerobic/status", status=True, missing=True)
@@ -285,6 +426,7 @@ def _aerobic(index):
         s.add("Ограничения качества сегмента", p + "/quality/limitations")
         s.add("Ограничение интерпретации дрейфа", p + "/drift/interpretation/limitation")
         s.lines.append("Дрейф относится только к этому сегменту; он не доказывает изменение физической формы и не описывает всю тренировку.")
+    _variable_window_report(s)
     return s
 
 
@@ -449,7 +591,14 @@ def render_compact_workout_sections(registry):
     if _available(index, "/target/status") in {"ok", "partial"}:
         t.add("Целевые блоки", "/target/summary/target_efforts_count")
         for k in _children(index, "/target/execution_quality"):
-            t.add(STATUS.get(k, k), "/target/execution_quality/" + k)
+            t.add("Качество исполнения — " + STATUS.get(k, k), "/target/execution_quality/" + k)
+        t.row(_labels("/target/summary", [("Структурно сопоставлено", "matched_efforts_count"),
+                                         ("Не сопоставлено", "unmatched_efforts_count")]))
+        for k in _children(index, "/target/structural_matching"):
+            t.add("Структурное соответствие — " + STATUS.get(k, k), "/target/structural_matching/" + k)
+        t.lines.append("Нераспознанное соответствие не означает невыполнение целевого блока.")
+    else:
+        t.lines.append("Недоступность оценки задания не доказывает, что спортсмен его пропустил.")
     a = _Section(index, "compact_aerobic", "Физиологическая реакция")
     a.add("Статус", "/aerobic/status", status=True)
     for p in _rows(index, "/aerobic/segments"):
@@ -459,6 +608,9 @@ def render_compact_workout_sections(registry):
         if _available(index, p + "/drift/drift_percent") is None:
             a.add("Причины недоступности дрейфа", p + "/drift/reasons")
     a.lines.append("Дрейф относится только к соответствующему сегменту, не ко всей тренировке.")
+    if (not _rows(index, "/aerobic_history/primary_comparisons") and not any(
+            _available(index, p+"/drift/drift_percent") is not None for p in _rows(index,"/aerobic/segments"))):
+        _variable_window_report(a, compact=True)
     h = _Section(index, "compact_history", "Сравнение с историей")
     for p in _rows(index, "/aerobic_history/primary_comparisons"):
         h.row(_labels(p, [("Основной аналог", "start_date"), ("ID", "activity_id"), ("Пар", "matched_pairs_count"),
@@ -474,3 +626,66 @@ def render_compact_workout_sections(registry):
     l.add("Сопоставимые точки восстановления", "/intervals/summary/recovery_comparable_checkpoints")
     l.lines.append("Отсутствие сопоставимых точек не означает отсутствие восстановления. Изменение формы не оценивалось.")
     return [x.finish() for x in (s,t,a,h,l)]
+
+
+COMPACT_MAX_CHARS = 3500
+
+
+def bound_compact_report(registry, sections):
+    """Keep whole sections or rebuild a concise factual core, never slice text.
+
+    Full report is untouched. Every emitted numeric fact retains its source ID.
+    """
+    def length(rows):
+        return len("\n\n".join(x["text"] for x in rows))
+    if length(sections) <= COMPACT_MAX_CHARS:
+        return sections
+    index = index_report_facts(registry)
+    if not registry["report_available"]:
+        return [{"section_id": "compact_unavailable", "text": "Отчёт недоступен. Причины — в полном отчёте.", "fact_ids": []}]
+    o = _Section(index, "compact_overview", "Тренировка")
+    o.row(_labels("/workout", [("Дата", "start_date")]))
+    o.row([("Средняя мощность", POWER, {}), ("FTP", FTP, {}), ("От FTP", RELATIVE, {})])
+    t = _Section(index, "compact_target", "Задание")
+    t.add("Статус", "/target/status", status=True)
+    t.row(_labels("/target/summary", [("Целевых блоков", "target_efforts_count"), ("Структурно сопоставлено", "matched_efforts_count"), ("Не сопоставлено", "unmatched_efforts_count")]))
+    t.row(_labels("/target/execution_quality", [("Близко к цели", "close_to_target"), ("Переменное исполнение", "variable_execution")]))
+    t.lines.append("Структурное соответствие не равно исполнению задания.")
+    a = _Section(index, "compact_aerobic", "Физиология")
+    a.add("Статус", "/aerobic/status", status=True)
+    drift_rows = _rows(index, "/aerobic/segments")
+    available = [p for p in drift_rows if _available(index, p+"/drift/drift_percent") is not None]
+    for p in available[:1]:
+        a.row(_fields(p, [("Сегмент", "segment_id", {}), ("Длительность", "duration_minutes", {}), ("Дрейф", "drift/drift_percent", {}), ("EF", "drift/interpretation/direction", {"status": True})]))
+    if not available:
+        a.lines.append("Классический дрейф не рассчитан.")
+        if drift_rows:
+            a.add("Причины для первого сегмента", drift_rows[0]+"/drift/reasons")
+    a.lines.append("Дрейф относится только к сегменту, не ко всей тренировке.")
+    v = "/variable_aerobic"
+    w = v+"/windows_summary"
+    if v+"/status" in index:
+        a.add("Режим окон", w+"/window_mode", status=True)
+        a.row(_labels(w, [("Окон с ЧСС", "physiology_windows_count"), ("Строгих окон", "strict_physiology_windows_count")]))
+        a.row(_labels(v+"/within_workout", [("Сопоставленных пар", "matched_pairs_count"), ("Δ мощности", "mean_power_difference_watts"), ("Δ ЧСС", "mean_heart_rate_difference_bpm"), ("Δ отношения мощность/ЧСС", "mean_window_efficiency_change_percent")]))
+        a.lines.append("Поздние минус ранние окна; предварительное сравнение, не классический дрейф. Запаздывание ЧСС не устранено.")
+    h = _Section(index, "compact_history", "История")
+    for p in _rows(index, "/aerobic_history/primary_comparisons")[:2]:
+        h.row(_labels(p, [("Аналог", "start_date"), ("Пар", "matched_pairs_count"), ("Δ мощности", "average_power_difference_watts"), ("Δ ЧСС", "average_heart_rate_difference_bpm"), ("Δ EF", "average_efficiency_change_percent")]))
+    if not h.lines:
+        for p in _rows(index, "/intervals/comparisons")[:1]:
+            h.row(_labels(p, [("Аналог", "start_date"), ("Пар", "matched_pairs_count"), ("Пар ЧСС", "summary/heart_rate_comparable_pairs"), ("Δ мощности", "summary/power_difference_watts/mean"), ("Δ ЧСС", "summary/heart_rate_difference_bpm/mean")]))
+    h.lines.append("Текущая минус историческая; сопоставимость ограничивает выводы.")
+    l = _Section(index, "compact_limits", "Ограничения")
+    l.add("Полное покрытие истории", "/history_statistics/history_coverage_complete")
+    l.add("Сопоставимые точки восстановления", "/intervals/summary/recovery_comparable_checkpoints")
+    l.lines.append("Недоступность сравнения не означает отсутствие восстановления. Изменение формы не оценивалось. Полные данные, ограничения и рекомендации — в расширенном отчёте.")
+    core = [x.finish() for x in (o,t,a,h,l)]
+    # Prefer preserving the concise core and add only complete coaching sections.
+    for section in sections:
+        if section["section_id"].startswith("coach_") and length(core+[section]) <= COMPACT_MAX_CHARS:
+            core.append(section)
+    if length(core) <= COMPACT_MAX_CHARS:
+        return core
+    # Defensive case: pathological source strings; never emit truncated claims.
+    return [{"section_id": "compact_overflow", "text": "Краткое представление превышает допустимый объём. Используй полный отчёт: там сохранены факты, ограничения и выводы. Изменение формы не оценивалось.", "fact_ids": []}]

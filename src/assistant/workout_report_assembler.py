@@ -2,7 +2,7 @@
 from copy import deepcopy
 from time import perf_counter
 
-from src.assistant.workout_report_renderer import render_workout_report_sections, render_compact_workout_sections
+from src.assistant.workout_report_renderer import render_workout_report_sections, render_compact_workout_sections, bound_compact_report
 from src.assistant.workout_report_llm_contract import (
     build_coaching_options, build_coaching_prompt, validate_coaching_response, prioritize_coaching_choices,
 )
@@ -14,8 +14,9 @@ def assemble_workout_report(registry, response=None):
     text = "\n\n".join(s["text"] for s in sections)
     validation = None
     if not registry["report_available"]:
+        compact = bound_compact_report(registry, sections)
         return {"coach_report": text, "report_sections": sections, "report_validation": None,
-                "compact_report": text, "compact_report_sections": sections, "report_source": "deterministic_unavailable", "report_validation_status": "not_validated"}
+                "compact_report": "\n\n".join(s["text"] for s in compact), "compact_report_sections": compact, "report_source": "deterministic_unavailable", "report_validation_status": "not_validated"}
     if response is not None:
         validation = validate_coaching_response(response, registry)
     valid = bool(validation and validation["status"] == "validated")
@@ -34,6 +35,7 @@ def assemble_workout_report(registry, response=None):
         sections.append({"section_id": "coach_unavailable",
             "text": "## Источник интерпретации\nОтвет модели не подтверждён. Факты и автоматические выводы сформированы Python.", "fact_ids": []})
     compact = render_compact_workout_sections(registry) + [s for s in sections if s["section_id"].startswith("coach_")]
+    compact = bound_compact_report(registry, compact)
     return {"coach_report": "\n\n".join(s["text"] for s in sections), "report_sections": sections,
             "compact_report": "\n\n".join(s["text"] for s in compact), "compact_report_sections": compact,
             "displayed_coaching_options": choices, "report_validation": validation,

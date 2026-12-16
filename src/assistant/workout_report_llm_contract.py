@@ -76,6 +76,24 @@ def build_coaching_options(registry):
                 suffix = "; среднее изменение EF " + ("положительное" if ev > 0 else "отрицательное" if ev < 0 else "нулевое с точностью округления")
             add(f"aerobic_analogue:{i}", "observation", f"В сравнении сопоставленных сегментов с основным аналогом {label} мощность в среднем {sign(pv)}, ЧСС в среднем {sign(hv)}{suffix}. Учитывай ограничения сопоставимости и возможный разный размер выборок; это не доказательство изменения формы.", evidence)
             advise(f"compare_analogue:{i}", "recommendation", f"Для следующего сравнения с аналогом {label} учитывай предшествующую нагрузку, условия и качество парных измерений, а не только направление разниц.", evidence)
+    # 19.5: the two most useful available primary aggregates must not disappear
+    # simply because the model selects lower-priority supporting observations.
+    primary_parts, primary_evidence = [], []
+    for p in _rows(index, "/aerobic_history/primary_comparisons"):
+        paths = [p+"/activity_id", p+"/start_date", p+"/matched_pairs_count",
+                 p+"/average_power_difference_watts", p+"/average_heart_rate_difference_bpm",
+                 p+"/average_efficiency_change_percent"]
+        values = [_available(index, path) for path in paths]
+        if any(value is None for value in values) or type(values[2]) is not int or values[2] <= 0:
+            continue
+        label = _safe(values[1])
+        primary_parts.append(f"{label} ({values[2]} пар): мощность {format_report_fact(index[paths[3]])}, ЧСС {format_report_fact(index[paths[4]])}, EF {format_report_fact(index[paths[5]])}")
+        primary_evidence.extend(paths)
+        if len(primary_parts) == 2:
+            break
+    if primary_parts:
+        add("aerobic_primary_summary", "observation", "Основные аэробные сравнения (текущая минус историческая, до двух доступных аналогов): "
+            + "; ".join(primary_parts) + ". Сопоставимость и размеры выборок ограничивают выводы; это не доказательство изменения формы.", primary_evidence)
     for i, p in enumerate(_rows(index, "/intervals/comparisons")):
         date, aid = p + "/start_date", p + "/activity_id"
         matched, hr = p + "/matched_pairs_count", p + "/summary/heart_rate_comparable_pairs"
@@ -104,7 +122,17 @@ def build_coaching_options(registry):
     variable = "/target/execution_quality/variable_execution"
     cv, vv = _available(index, close), _available(index, variable)
     if type(target_count) is int and target_count > 0 and type(cv) is int and type(vv) is int and 0 <= cv + vv <= target_count:
-        add("target_execution", "observation", f"Из {target_count} целевых блоков близко к цели: {cv}; переменное исполнение: {vv}. Это оценка исполнения, а не распознавания структуры.", [target, close, variable])
+        target_text = f"Из {target_count} целевых блоков близко к цели: {cv}; переменное исполнение: {vv}. Это оценка исполнения, а не распознавания структуры."
+        target_evidence = [target, close, variable]
+        if cv + vv < target_count:
+            target_text += " Остальные категории исполнения смотри в фактическом разделе."
+        matched = "/target/summary/matched_efforts_count"
+        unmatched_summary = "/target/summary/unmatched_efforts_count"
+        m, u = _available(index, matched), _available(index, unmatched_summary)
+        if type(m) is int and type(u) is int and m+u == target_count:
+            target_text += f" Отдельно: структурно сопоставлено {m}, не сопоставлено {u}. Последнее не означает пропуск задания."
+            target_evidence.extend([matched, unmatched_summary])
+        add("target_execution", "observation", target_text, target_evidence)
         if vv > 0:
             advise("target_consistency", "recommendation", "В аналогичном задании удели внимание равномерности мощности в целевых окнах, если это соответствует плану; не увеличивай цель только по этому отчёту.", [target, variable])
     profile = "/structural/load_profile/"
@@ -114,6 +142,65 @@ def build_coaching_options(registry):
         path = profile + "power_zone_distribution/" + _available(index, zone) + "/percent"
         if _available(index, path) is not None:
             add("load_profile", "observation", f"Доминирующая зона — {_safe(label)} ({format_report_fact(index[path])} времени классифицированных записей мощности). Средняя мощность не отражает все колебания нагрузки.", [zone, pattern, path])
+    # 19.7: independent observations from actual measured, eligible windows.
+    base = "/variable_aerobic"
+    win = base+"/windows_summary"
+    count, power, heart = win+"/physiology_windows_count", win+"/average_paired_power_watts", win+"/average_heart_rate_bpm"
+    n = _available(index, count)
+    if type(n) is int and n > 0 and _available(index, power) is not None and _available(index, heart) is not None:
+        evidence = [count, power, heart]
+        text = f"Оконная оценка переменной мощности: {n} пригодных окон; средняя парная мощность {format_report_fact(index[power])}, ЧСС {format_report_fact(index[heart])}."
+        ef = win+"/paired_power_to_hr_ratio"
+        if _available(index, ef) is not None:
+            text += f" Парное отношение мощности к ЧСС: {format_report_fact(index[ef])}."
+            evidence.append(ef)
+        pair = base+"/within_workout"
+        pair_paths = [pair+"/matched_pairs_count", pair+"/mean_power_difference_watts", pair+"/mean_heart_rate_difference_bpm"]
+        if all(_available(index, x) is not None for x in pair_paths):
+            text += (f" Для {index[pair_paths[0]]['value']} сопоставленных пар поздние минус ранние окна: мощность "
+                     f"{format_report_fact(index[pair_paths[1]])}, ЧСС {format_report_fact(index[pair_paths[2]])}.")
+            evidence += pair_paths
+            change = pair+"/mean_window_efficiency_change_percent"
+            if _available(index, change) is not None:
+                text += f" Среднее изменение отношения мощности к ЧСС по этим парам: {format_report_fact(index[change])}."
+                evidence.append(change)
+        elif _available(index, pair+"/status") == "insufficient_data":
+            text += " Для количественного сравнения ранних и поздних окон недостаточно пар."
+            evidence.append(pair+"/status")
+        mode = win+"/window_mode"
+        if _available(index, mode) == "mixed_sliding_v1":
+            text += " Использованы скользящие окна с ограниченными интенсивными включениями и сопоставлением профилей нагрузки."
+            evidence.append(mode)
+        if _available(index, pair+"/comparison_policy") == "band_load_v1":
+            text += " Применено ограниченное сопоставление диапазонов нагрузки, не строгих профилей."
+            evidence.append(pair+"/comparison_policy")
+        text += " Это предварительное сравнение окон, не классический дрейф; учитывай предшествующую нагрузку и запаздывание ЧСС."
+        add("variable_physiology", "observation", text, evidence)
+        advise("variable_review", "recommendation", "При следующих сопоставлениях переменной нагрузки используй окна с похожей мощностью и предыдущей нагрузкой; отдельно учитывай каденс, охлаждение и условия. Не делай вывода о форме по одному сравнению.", evidence)
+    elif type(n) is int and n == 0:
+        add("variable_no_windows", "observation", "Дополнительная оконная методика также не выявила пригодных парных окон. Это ограничение метода или данных, не отсутствие аэробной работы.", [count])
+    for row in _rows(index, base+"/history"):
+        paths = [row+"/activity_id",row+"/start_date",row+"/matched_pairs_count",
+                 row+"/mean_power_difference_watts",row+"/mean_heart_rate_difference_bpm"]
+        vals = [_available(index,x) for x in paths]
+        if any(v is None for v in vals):
+            continue
+        text = (f"Исторический оконный аналог {_safe(vals[1])}: {vals[2]} сопоставленных пар, текущая минус историческая — "
+                f"мощность {format_report_fact(index[paths[3]])}, ЧСС {format_report_fact(index[paths[4]])}. "
+                "Сравнение относится только к подобранным окнам, учитывает предыдущую нагрузку и не доказывает изменение формы.")
+        if _available(index, row+"/comparison_policy") == "band_load_v1":
+            text += " Применено ограниченное сопоставление диапазонов нагрузки."
+            paths.append(row+"/comparison_policy")
+            observed = row+"/observed_prefix_pairs_count"
+            if (_available(index, observed) or 0) > 0:
+                text += " Накопленная работа оценена по наблюдаемым записям с пропусками."
+                paths.append(observed)
+        add("variable_history_summary", "observation", text, paths)
+        break
+    burst = base+"/bursts/short_bursts_count"
+    amount = _available(index, burst)
+    if type(amount) is int and amount > 0:
+        add("variable_bursts", "observation", f"По мощности найдено коротких включений (3–60 с, ≥95% FTP): {amount}. Это наблюдаемые серии с известными границами, а не доказательство выполнения запланированных интервалов.", [burst])
     recovery = "/intervals/summary/recovery_comparable_checkpoints"
     if type(_available(index, recovery)) is int and _available(index, recovery) == 0:
         add("recovery_coverage", "observation", "В переданном анализе нет сопоставимых контрольных точек восстановления. Это не свидетельствует об отсутствии восстановления организма.", [recovery])
@@ -145,12 +232,14 @@ def build_coaching_options(registry):
 def coaching_priority(option_id):
     family = option_id.split(":", 1)[0]
     order = {"target_execution": 0, "target_consistency": 0, "drift": 1, "repeat_drift": 1,
-             "no_stable_segment": 2, "stable_comparison": 2, "load_profile": 3,
-             "interval_coverage": 4, "interval_review": 4, "aerobic_analogue": 5,
-             "progression": 6, "progression_review": 6, "compare_analogue": 7,
-             "target_matching": 8, "target_review": 8, "history_partial": 9,
-             "history_review": 9, "recovery_coverage": 10, "recovery_review": 10}
-    return order.get(family, 11)
+             "aerobic_primary_summary": 2, "variable_physiology": 3, "variable_review": 3, "variable_history_summary": 3,
+             "no_stable_segment": 4, "stable_comparison": 4, "load_profile": 5,
+             "variable_bursts": 6, "variable_no_windows": 6,
+             "interval_coverage": 7, "interval_review": 7, "aerobic_analogue": 8,
+             "progression": 9, "progression_review": 9, "compare_analogue": 10,
+             "target_matching": 11, "target_review": 11, "history_partial": 12,
+             "history_review": 12, "recovery_coverage": 13, "recovery_review": 13}
+    return order.get(family, 14)
 
 
 def build_coaching_schema(registry):
@@ -168,15 +257,22 @@ def build_coaching_schema(registry):
 def prioritize_coaching_choices(options, selected=None):
     """Keep model choices within topic, add key evidence, avoid same-family repetition."""
     preferred = {o["option_id"]: i for i, o in enumerate(selected or [])}
-    ordered = sorted(options, key=lambda o: (
-        0 if coaching_priority(o["option_id"]) <= 1 else 1 if o["option_id"] in preferred else 2,
-        preferred.get(o["option_id"], MAX_OPTIONS), coaching_priority(o["option_id"])))
+    def order(option):
+        key = option["option_id"]
+        priority = coaching_priority(key)
+        return (0, priority, preferred.get(key, MAX_OPTIONS)) if priority <= 3 else (
+            1 if key in preferred else 2, preferred.get(key, MAX_OPTIONS), priority)
+    ordered = sorted(options, key=order)
     result, families = [], set()
     for kind, limit in (("observation", 3), ("recommendation", 2)):
         count = 0
         for o in ordered:
             family = o["option_id"].split(":", 1)[0]
-            # Keep separately grounded historical observations, but collapse repeated advice.
+            # The combined primary summary already covers its two dated aggregates.
+            # Keep other dated observations only if not duplicated in the displayed summary.
+            if family == "aerobic_analogue" and any(x["option_id"] == "aerobic_primary_summary" and
+                    set(o["evidence_ids"]) <= set(x["evidence_ids"]) for x in result):
+                continue
             key = (kind, family if kind == "recommendation" else o["option_id"])
             if o["kind"] != kind or key in families or count >= limit:
                 continue
@@ -215,7 +311,7 @@ def build_coaching_prompt(registry, question=None, repair_errors=None):
         '{"schema_version":"' + CONTRACT_VERSION + '","selected":["option_id","option_id"]}. '
         "В selected указывай только реальные option_id из списка. Выбери от одного до пяти разных вариантов, "
         "минимум одно наблюдение и одну рекомендацию, если оба типа доступны. Python сам привяжет источники. "
-        "При наличии оценки выполнения задания и доступного дрейфа удели им приоритет. Не повторяй однотипные рекомендации. Порядок — от наиболее полезного к менее полезному. "
+        "Приоритизируй выполнение задания, доступный классический дрейф, основные исторические агрегаты и пригодные окна переменной мощности. Не смешивай методы. Не повторяй однотипные рекомендации. Порядок — от наиболее полезного к менее полезному. "
         "Если вопрос не покрыт вариантами, не выдумывай ответ.\n<coaching_data>\n" +
         _json(data) + "\n</coaching_data>"
     )
