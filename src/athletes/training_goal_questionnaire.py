@@ -11,7 +11,7 @@ GOAL_QUESTIONS = [
     },
     {
         "field": "event_date",
-        "question": "Когда состоится главное событие? (ГГГГ-ММ-ДД)",
+        "question": "Когда состоится главное событие? (ДД.ММ.ГГГГ)",
         "required": True,
     },
     {
@@ -86,10 +86,11 @@ def validate_goal_answer(field, answer):
             raise ValueError("Дата должна быть строкой")
 
         try:
-            parsed_date = date.fromisoformat(answer.strip())
+            from src.telegram_bot.acceptance_utils import parse_date
+            parsed_date = parse_date(answer)
         except ValueError as error:
             raise ValueError(
-                "Укажи дату в формате ГГГГ-ММ-ДД"
+                "Укажи дату в формате ДД.ММ.ГГГГ"
             ) from error
 
         if parsed_date < date.today():

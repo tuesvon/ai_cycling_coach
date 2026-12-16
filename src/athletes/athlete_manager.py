@@ -1,5 +1,8 @@
 import json
 import sqlite3
+import re
+
+from contextlib import closing
 
 from datetime import datetime, timezone
 
@@ -45,7 +48,7 @@ DEFAULT_ATHLETE_CAPABILITIES = {
 def initialize_athlete_capabilities_table():
     initialize_database()
 
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         connection.execute("""
             CREATE TABLE IF NOT EXISTS athlete_capabilities (
                 athlete_id TEXT PRIMARY KEY,
@@ -61,10 +64,25 @@ def initialize_athlete_capabilities_table():
             )
         """)
 
+class AthleteIdentityMigrationError(RuntimeError):
+    """Existing identity data requires manual review; no automatic reassignment."""
+
+
+def normalize_telegram_id(telegram_id):
+    """Canonical positive decimal Telegram user ID, not a chat or username."""
+    if isinstance(telegram_id, bool) or not isinstance(telegram_id, (int, str)):
+        raise ValueError("Некорректный Telegram ID")
+    value = str(telegram_id)
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", value) or int(value) > 2**63 - 1:
+        raise ValueError("Некорректный Telegram ID")
+    return value
+
+
 def initialize_athletes_table():
     initialize_database()
 
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
         connection.execute("""
             CREATE TABLE IF NOT EXISTS athletes (
                 athlete_id TEXT PRIMARY KEY,
@@ -75,126 +93,133 @@ def initialize_athletes_table():
                 created_at TEXT NOT NULL
             )
         """)
+        # Do not silently normalize or assign pre-existing ambiguous identities.
+        rows = connection.execute(
+            "SELECT telegram_id FROM athletes WHERE telegram_id IS NOT NULL"
+        ).fetchall()
+        seen = set()
+        for (value,) in rows:
+            try:
+                canonical = normalize_telegram_id(value)
+            except ValueError:
+                raise AthleteIdentityMigrationError(
+                    "Обнаружен некорректный Telegram ID; нужна ручная проверка базы"
+                ) from None
+            if canonical in seen:
+                raise AthleteIdentityMigrationError(
+                    "Обнаружены повторяющиеся Telegram ID; нужна ручная проверка базы"
+                )
+            seen.add(canonical)
+        connection.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_athletes_telegram_id
+            ON athletes(telegram_id) WHERE telegram_id IS NOT NULL
+        """)
 
 
 def register_athlete(api_key, telegram_id=None, data_sources=None):
-    """
-    Проверяет API-ключ Intervals.icu и регистрирует спортсмена.
-    Сам API-ключ в профиль не записывается.
-    """
+    """Trusted registration entry point; verify explicit key before any write.
 
-    if not api_key or not api_key.strip():
+    Passing no Telegram ID is the legacy/local administrative path, not
+    authentication for an untrusted Telegram request.
+    """
+    if not isinstance(api_key, str) or not api_key.strip():
         raise ValueError("API-ключ не может быть пустым")
-
-    # Проверяем ключ и получаем данные спортсмена
-    athlete_data = get_athlete_data(api_key=api_key.strip())
-
+    requested_id = (
+        normalize_telegram_id(telegram_id) if telegram_id is not None else None
+    )
+    api_key = api_key.strip()
+    # Network I/O is outside the SQLite write lock.
+    athlete_data = get_athlete_data(api_key=api_key)
     intervals_id = athlete_data.get("id")
     name = athlete_data.get("name")
-
     if not intervals_id:
         raise ValueError("Intervals.icu не вернул ID спортсмена")
-
     if not name:
         raise ValueError("Intervals.icu не вернул имя спортсмена")
-
     athlete_id = str(intervals_id)
-
-    sources = data_sources or DEFAULT_DATA_SOURCES
-
     initialize_athletes_table()
 
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
         existing = connection.execute(
-            """
-            SELECT telegram_id
-            FROM athletes
-            WHERE athlete_id = ?
-            """,
-            (athlete_id,)
+            "SELECT telegram_id, data_sources FROM athletes WHERE athlete_id = ?",
+            (athlete_id,),
         ).fetchone()
-
-        if existing:
-            existing_telegram_id = existing[0]
-
-            if (
-                existing_telegram_id is not None
-                and telegram_id is not None
-                and existing_telegram_id != str(telegram_id)
-            ):
-                raise ValueError(
-                    "Этот аккаунт Intervals.icu уже зарегистрирован "
-                    "другим пользователем Telegram"
-                )
-
-        else:
-            # Проверяем, не зарегистрирован ли аккаунт под другим ID
-            existing_account = connection.execute(
-                """
-                SELECT athlete_id
-                FROM athletes
-                WHERE intervals_athlete_id = ?
-                """,
-                (athlete_id,)
+        other = connection.execute(
+            "SELECT athlete_id FROM athletes WHERE intervals_athlete_id = ?",
+            (athlete_id,),
+        ).fetchone()
+        if other is not None and other[0] != athlete_id:
+            raise ValueError("Аккаунт уже зарегистрирован")
+        previous_id = existing[0] if existing else None
+        if previous_id is not None and requested_id is not None and previous_id != requested_id:
+            raise ValueError("Этот аккаунт Intervals.icu уже зарегистрирован другим пользователем Telegram")
+        effective_id = requested_id if requested_id is not None else previous_id
+        if effective_id is not None:
+            owner = connection.execute(
+                "SELECT athlete_id FROM athletes WHERE telegram_id = ?",
+                (effective_id,),
             ).fetchone()
+            if owner is not None and owner[0] != athlete_id:
+                raise ValueError("Telegram ID уже привязан к другому спортсмену")
 
-            if existing_account:
-                raise ValueError("Аккаунт уже зарегистрирован")
-
-    # Сохраняем API-ключ только после успешной проверки
-    save_api_key(
-        athlete_id=athlete_id,
-        provider="intervals",
-        api_key=api_key.strip()
-    )
-
-    created_at = datetime.now(timezone.utc).isoformat()
-
-    with sqlite3.connect(DATABASE_PATH) as connection:
-        connection.execute(
-            """
+        if data_sources is not None:
+            sources = data_sources
+        elif existing is not None:
+            sources = json.loads(existing[1])
+        else:
+            sources = DEFAULT_DATA_SOURCES
+        sources_json = json.dumps(sources, ensure_ascii=False)
+        connection.execute("""
             INSERT INTO athletes (
-                athlete_id,
-                telegram_id,
-                intervals_athlete_id,
-                name,
-                data_sources,
-                created_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(athlete_id)
-            DO UPDATE SET
-                telegram_id = COALESCE(
-                    excluded.telegram_id,
-                    athletes.telegram_id
-                ),
+                athlete_id, telegram_id, intervals_athlete_id, name,
+                data_sources, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(athlete_id) DO UPDATE SET
+                telegram_id = excluded.telegram_id,
                 name = excluded.name,
                 data_sources = excluded.data_sources
-            """,
-            (
-                athlete_id,
-                str(telegram_id) if telegram_id is not None else None,
-                athlete_id,
-                name,
-                json.dumps(sources, ensure_ascii=False),
-                created_at
-            )
-        )
+        """, (athlete_id, effective_id, athlete_id, name, sources_json,
+              datetime.now(timezone.utc).isoformat()))
+        save_api_key(athlete_id=athlete_id, provider="intervals",
+                     api_key=api_key, connection=connection)
 
     return {
         "athlete_id": athlete_id,
         "intervals_athlete_id": athlete_id,
         "name": name,
-        "telegram_id": telegram_id,
-        "data_sources": sources,
-        "registered": True
+        # Preserve the legacy caller-supplied type when explicitly provided.
+        "telegram_id": telegram_id if telegram_id is not None else effective_id,
+        "data_sources": json.loads(sources_json),
+        "registered": True,
+    }
+
+
+def get_athlete_by_telegram_id(telegram_id):
+    """Resolve identity using a trusted Telegram user ID; never use a default."""
+    canonical = normalize_telegram_id(telegram_id)
+    initialize_athletes_table()
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
+        connection.row_factory = sqlite3.Row
+        row = connection.execute(
+            "SELECT * FROM athletes WHERE telegram_id = ?", (canonical,)
+        ).fetchone()
+    if row is None:
+        return None
+    return {
+        "athlete_id": row["athlete_id"],
+        "telegram_id": row["telegram_id"],
+        "intervals_athlete_id": row["intervals_athlete_id"],
+        "name": row["name"],
+        "data_sources": json.loads(row["data_sources"]),
+        "created_at": row["created_at"],
     }
 
 
 def get_athlete(athlete_id):
     initialize_athletes_table()
 
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         connection.row_factory = sqlite3.Row
 
         row = connection.execute(
@@ -274,7 +299,7 @@ def save_athlete_capabilities(athlete_id, capabilities=None):
 
     updated_at = datetime.now(timezone.utc).isoformat()
 
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         connection.execute(
             """
             INSERT INTO athlete_capabilities (
@@ -315,7 +340,7 @@ def save_athlete_capabilities(athlete_id, capabilities=None):
 def get_athlete_capabilities(athlete_id):
     initialize_athlete_capabilities_table()
 
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         connection.row_factory = sqlite3.Row
 
         row = connection.execute(
@@ -342,7 +367,7 @@ def get_athlete_capabilities(athlete_id):
 def get_all_athletes():
     initialize_athletes_table()
 
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         rows = connection.execute(
             """
             SELECT athlete_id
@@ -359,7 +384,7 @@ def get_all_athletes():
 def delete_athlete(athlete_id):
     initialize_athletes_table()
 
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         connection.execute(
             "DELETE FROM credentials WHERE athlete_id = ?",
             (str(athlete_id),)

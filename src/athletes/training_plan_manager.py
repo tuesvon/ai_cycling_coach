@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 
 from src.athletes.credentials import DATABASE_PATH, initialize_database
@@ -9,7 +10,7 @@ def initialize_training_plans_table():
     """Создаёт таблицы недельных планов и тренировок."""
     initialize_database()
 
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         connection.execute("""
             CREATE TABLE IF NOT EXISTS weekly_training_plans (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -49,7 +50,7 @@ def create_weekly_plan(athlete_id, week_start, workouts, goal_description=None):
 
     now = datetime.now(timezone.utc).isoformat()
 
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         cursor = connection.execute("""
             INSERT INTO weekly_training_plans (
                 athlete_id, week_start, goal_description, created_at
@@ -84,7 +85,7 @@ def get_weekly_plan(plan_id):
     """Возвращает недельный план и все его тренировки."""
     initialize_training_plans_table()
 
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         connection.row_factory = sqlite3.Row
 
         plan = connection.execute("""
@@ -119,7 +120,7 @@ def initialize_workout_revisions_table():
     """Создаёт таблицу истории изменений тренировок."""
     initialize_training_plans_table()
 
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         connection.execute("""
             CREATE TABLE IF NOT EXISTS workout_revisions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -159,7 +160,7 @@ def adapt_planned_workout(
 
     now = datetime.now(timezone.utc).isoformat()
 
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         connection.row_factory = sqlite3.Row
 
         existing = connection.execute("""
@@ -210,7 +211,7 @@ def get_workout_revisions(workout_id):
     """Возвращает историю изменений тренировки."""
     initialize_workout_revisions_table()
 
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         connection.row_factory = sqlite3.Row
 
         rows = connection.execute("""
@@ -255,7 +256,7 @@ def adapt_weekly_plan(plan_id, changes):
 
     now = datetime.now(timezone.utc).isoformat()
 
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         connection.row_factory = sqlite3.Row
 
         plan = connection.execute(

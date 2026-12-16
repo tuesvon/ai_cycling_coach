@@ -1,5 +1,6 @@
 import os
 import sqlite3
+from contextlib import closing
 
 from dotenv import load_dotenv
 
@@ -31,7 +32,7 @@ def get_cipher():
 def initialize_database():
     DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
 
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         connection.execute("""
             CREATE TABLE IF NOT EXISTS credentials (
                 athlete_id TEXT NOT NULL,
@@ -42,29 +43,35 @@ def initialize_database():
         """)
 
 
-def save_api_key(athlete_id, provider, api_key):
-    cipher = get_cipher()
-    encrypted_key = cipher.encrypt(api_key.encode())
+def save_api_key(athlete_id, provider, api_key, *, connection=None):
+    """Store a Fernet-encrypted key, optionally in a caller-owned transaction.
+
+    A supplied connection must have an active transaction and initialized
+    credentials table. The caller owns commit, rollback and close.
+    """
+    encrypted_key = get_cipher().encrypt(api_key.encode())
+    sql = """
+        INSERT INTO credentials (athlete_id, provider, encrypted_api_key)
+        VALUES (?, ?, ?)
+        ON CONFLICT(athlete_id, provider)
+        DO UPDATE SET encrypted_api_key = excluded.encrypted_api_key
+    """
+    params = (athlete_id, provider, encrypted_key)
+    if connection is not None:
+        if not connection.in_transaction:
+            raise ValueError("An active credentials transaction is required")
+        connection.execute(sql, params)
+        return
 
     initialize_database()
-
-    with sqlite3.connect(DATABASE_PATH) as connection:
-        connection.execute("""
-            INSERT INTO credentials (
-                athlete_id,
-                provider,
-                encrypted_api_key
-            )
-            VALUES (?, ?, ?)
-            ON CONFLICT(athlete_id, provider)
-            DO UPDATE SET encrypted_api_key = excluded.encrypted_api_key
-        """, (athlete_id, provider, encrypted_key))
+    with closing(sqlite3.connect(DATABASE_PATH)) as owned_connection, owned_connection:
+        owned_connection.execute(sql, params)
 
 
 def get_api_key(athlete_id, provider):
     initialize_database()
 
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         result = connection.execute("""
             SELECT encrypted_api_key
             FROM credentials
@@ -82,7 +89,7 @@ def get_api_key(athlete_id, provider):
 def delete_api_key(athlete_id, provider):
     initialize_database()
 
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         connection.execute("""
             DELETE FROM credentials
             WHERE athlete_id = ? AND provider = ?
